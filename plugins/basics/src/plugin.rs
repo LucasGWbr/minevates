@@ -228,7 +228,7 @@ pub(crate) struct State {
     last_pvp: HashMap<String, (String, Instant)>,
     /// MINEVATES PATCH: who shot each arrow or trident (Pumpkin names the projectile as the
     /// damager), so /ranking kills and combat tag count ranged PvP too.
-    tiros: HashMap<i32, (String, Instant)>,
+    tiros: HashMap<i32, (i32, Instant)>,
     /// MINEVATES PATCH: channel each player picked with /g, /p or /cc, until they leave.
     pub canais: HashMap<String, Canal>,
     /// MINEVATES PATCH: plain near messages since joining, of who did not pick a channel.
@@ -1523,10 +1523,6 @@ fn tick_state(server: &Server) {
         more::tick_second(st, server);
         if st.ticks % 50 == 0 {
             st.flush();
-            // MINEVATES PATCH: drop expired projectile entries even when no new shots are fired
-            if !st.tiros.is_empty() {
-                st.tiros.retain(|_, (_, at)| at.elapsed().as_secs() < TIRO_SECS);
-            }
         }
         if st.ticks % 100 == 0 {
             holo::tick(st, server);
@@ -1544,37 +1540,26 @@ fn combat_msg(left: u64) -> String {
     format!("&cVoce esta em combate! Espere {left}s para se teleportar.")
 }
 
-/// MINEVATES PATCH: arrows/tridents still flying after this are forgotten (matches Clans).
+/// MINEVATES PATCH: an arrow still flying after this long is forgotten (matches Clans).
 const TIRO_SECS: u64 = 30;
-const MAX_TIROS: usize = 4096;
 
-/// MINEVATES PATCH: a PvP hit tags both players for `combat-tag-seconds`.
-/// MINEVATES PATCH: also resolves player-shot arrows and tridents via `State::tiros` for `/ranking` kills and combat tag.
+/// MINEVATES PATCH: a PvP hit tags both players for `combat-tag-seconds` and records `last_pvp`
+/// for `/ranking kills` (arrows and tridents resolve through `State::tiros`, like Clans).
 struct OnPvp;
 impl EventHandler<EntityDamageByEntityEvent> for OnPvp {
     fn handle(&self, server: Server, e: Data<EntityDamageByEntityEvent>) -> Data<EntityDamageByEntityEvent> {
         if e.cancelled {
             return e;
         }
+        let Some(mut guard) = try_lock() else { return e };
+        let Some(st) = guard.as_mut() else { return e };
         let players = server.get_all_players();
-        let Some(v) = players.iter().find(|p| p.as_entity().get_id() as i32 == e.entity_id) else {
-            return e;
-        };
-        let vk = key(&v.get_id());
-        let direct = players
-            .iter()
-            .find(|p| p.as_entity().get_id() as i32 == e.damager_id)
-            .map(|a| key(&a.get_id()));
-        if let Some(st) = try_lock().as_mut().and_then(|g| g.as_mut()) {
-            let attacker_key = direct.or_else(|| {
-                st.tiros
-                    .get(&e.damager_id)
-                    .filter(|(_, at)| at.elapsed().as_secs() < TIRO_SECS)
-                    .map(|(ak, _)| ak.clone())
-            });
-            if let Some(ak) = attacker_key
-                && vk != ak
-            {
+        let find = |id: i32| players.iter().find(|p| p.as_entity().get_id() as i32 == id);
+        // An arrow or trident: whoever shot it
+        let damager = st.tiros.get(&e.damager_id).map_or(e.damager_id, |(dono, _)| *dono);
+        if let (Some(v), Some(a)) = (find(e.entity_id), find(damager)) {
+            let (vk, ak) = (key(&v.get_id()), key(&a.get_id()));
+            if vk != ak {
                 let now = Instant::now();
                 st.last_pvp.insert(vk.clone(), (ak.clone(), now));
                 if st.cfg.combat_tag_seconds > 0 {
@@ -1587,28 +1572,15 @@ impl EventHandler<EntityDamageByEntityEvent> for OnPvp {
     }
 }
 
-/// MINEVATES PATCH: remember which player shot each arrow or trident (see `State::tiros`).
+/// MINEVATES PATCH: remember who shot each projectile (see `State::tiros`).
 struct OnLaunch;
 impl EventHandler<ProjectileLaunchEvent> for OnLaunch {
-    fn handle(&self, server: Server, e: Data<ProjectileLaunchEvent>) -> Data<ProjectileLaunchEvent> {
-        if e.cancelled {
-            return e;
-        }
-        let Some(shooter_id) = e.shooter_id else {
-            return e;
-        };
-        let Some(shooter) = server
-            .get_all_players()
-            .into_iter()
-            .find(|p| p.as_entity().get_id() as i32 == shooter_id)
-        else {
-            return e;
-        };
-        if let Some(st) = try_lock().as_mut().and_then(|g| g.as_mut()) {
-            st.tiros.retain(|_, (_, at)| at.elapsed().as_secs() < TIRO_SECS);
-            if st.tiros.len() < MAX_TIROS || st.tiros.contains_key(&e.entity_id) {
-                st.tiros.insert(e.entity_id, (key(&shooter.get_id()), Instant::now()));
-            }
+    fn handle(&self, _server: Server, e: Data<ProjectileLaunchEvent>) -> Data<ProjectileLaunchEvent> {
+        if !e.cancelled
+            && let (Some(dono), Some(st)) = (e.shooter_id, try_lock().as_mut().and_then(|g| g.as_mut()))
+        {
+            st.tiros.retain(|_, (_, t)| t.elapsed().as_secs() < TIRO_SECS);
+            st.tiros.insert(e.entity_id, (dono, Instant::now()));
         }
         e
     }
