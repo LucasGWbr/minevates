@@ -14,6 +14,8 @@ use pumpkin_plugin_api::events::{
     EventHandler, EventPriority, FromIntoEvent, InventoryClickEvent, InventoryCloseEvent, PlayerChatEvent, PlayerCommandSendEvent,
     BlockBreakEvent, PlayerDeathEvent, PlayerJoinEvent, PlayerLeaveEvent, PlayerRespawnEvent, PlayerTeleportEvent,
     EntityDamageByEntityEvent, EntityDamageEvent,
+    // MINEVATES PATCH: track player-shot arrows and tridents for /ranking kills and combat tag
+    ProjectileLaunchEvent,
 };
 use pumpkin_plugin_api::permission::{Permission, PermissionDefault, PermissionLevel};
 use pumpkin_plugin_api::permissions::{FS_READ_DATA, FS_WRITE_DATA};
@@ -224,6 +226,9 @@ pub(crate) struct State {
     combat: HashMap<String, Instant>,
     /// MINEVATES PATCH: victim key -> (attacker key, when) of the last PvP hit, for /ranking kills.
     last_pvp: HashMap<String, (String, Instant)>,
+    /// MINEVATES PATCH: who shot each arrow or trident (Pumpkin names the projectile as the
+    /// damager), so /ranking kills and combat tag count ranged PvP too.
+    tiros: HashMap<i32, (String, Instant)>,
     /// MINEVATES PATCH: channel each player picked with /g, /p or /cc, until they leave.
     pub canais: HashMap<String, Canal>,
     /// MINEVATES PATCH: plain near messages since joining, of who did not pick a channel.
@@ -1518,6 +1523,10 @@ fn tick_state(server: &Server) {
         more::tick_second(st, server);
         if st.ticks % 50 == 0 {
             st.flush();
+            // MINEVATES PATCH: drop expired projectile entries even when no new shots are fired
+            if !st.tiros.is_empty() {
+                st.tiros.retain(|_, (_, at)| at.elapsed().as_secs() < TIRO_SECS);
+            }
         }
         if st.ticks % 100 == 0 {
             holo::tick(st, server);
@@ -1535,7 +1544,12 @@ fn combat_msg(left: u64) -> String {
     format!("&cVoce esta em combate! Espere {left}s para se teleportar.")
 }
 
+/// MINEVATES PATCH: arrows/tridents still flying after this are forgotten (matches Clans).
+const TIRO_SECS: u64 = 30;
+const MAX_TIROS: usize = 4096;
+
 /// MINEVATES PATCH: a PvP hit tags both players for `combat-tag-seconds`.
+/// MINEVATES PATCH: also resolves player-shot arrows and tridents via `State::tiros` for `/ranking` kills and combat tag.
 struct OnPvp;
 impl EventHandler<EntityDamageByEntityEvent> for OnPvp {
     fn handle(&self, server: Server, e: Data<EntityDamageByEntityEvent>) -> Data<EntityDamageByEntityEvent> {
@@ -1543,19 +1557,57 @@ impl EventHandler<EntityDamageByEntityEvent> for OnPvp {
             return e;
         }
         let players = server.get_all_players();
-        let victim = players.iter().find(|p| p.as_entity().get_id() as i32 == e.entity_id);
-        let attacker = players.iter().find(|p| p.as_entity().get_id() as i32 == e.damager_id);
-        if let (Some(v), Some(a)) = (victim, attacker) {
-            let (vk, ak) = (key(&v.get_id()), key(&a.get_id()));
-            if vk != ak {
-                if let Some(st) = try_lock().as_mut().and_then(|g| g.as_mut()) {
-                    st.last_pvp.insert(vk.clone(), (ak.clone(), Instant::now()));
-                    if st.cfg.combat_tag_seconds > 0 {
-                        let now = Instant::now();
-                        st.combat.insert(vk, now);
-                        st.combat.insert(ak, now);
-                    }
+        let Some(v) = players.iter().find(|p| p.as_entity().get_id() as i32 == e.entity_id) else {
+            return e;
+        };
+        let vk = key(&v.get_id());
+        let direct = players
+            .iter()
+            .find(|p| p.as_entity().get_id() as i32 == e.damager_id)
+            .map(|a| key(&a.get_id()));
+        if let Some(st) = try_lock().as_mut().and_then(|g| g.as_mut()) {
+            let attacker_key = direct.or_else(|| {
+                st.tiros
+                    .get(&e.damager_id)
+                    .filter(|(_, at)| at.elapsed().as_secs() < TIRO_SECS)
+                    .map(|(ak, _)| ak.clone())
+            });
+            if let Some(ak) = attacker_key
+                && vk != ak
+            {
+                let now = Instant::now();
+                st.last_pvp.insert(vk.clone(), (ak.clone(), now));
+                if st.cfg.combat_tag_seconds > 0 {
+                    st.combat.insert(vk, now);
+                    st.combat.insert(ak, now);
                 }
+            }
+        }
+        e
+    }
+}
+
+/// MINEVATES PATCH: remember which player shot each arrow or trident (see `State::tiros`).
+struct OnLaunch;
+impl EventHandler<ProjectileLaunchEvent> for OnLaunch {
+    fn handle(&self, server: Server, e: Data<ProjectileLaunchEvent>) -> Data<ProjectileLaunchEvent> {
+        if e.cancelled {
+            return e;
+        }
+        let Some(shooter_id) = e.shooter_id else {
+            return e;
+        };
+        let Some(shooter) = server
+            .get_all_players()
+            .into_iter()
+            .find(|p| p.as_entity().get_id() as i32 == shooter_id)
+        else {
+            return e;
+        };
+        if let Some(st) = try_lock().as_mut().and_then(|g| g.as_mut()) {
+            st.tiros.retain(|_, (_, at)| at.elapsed().as_secs() < TIRO_SECS);
+            if st.tiros.len() < MAX_TIROS || st.tiros.contains_key(&e.entity_id) {
+                st.tiros.insert(e.entity_id, (key(&shooter.get_id()), Instant::now()));
             }
         }
         e
@@ -1661,6 +1713,7 @@ impl Plugin for Basics {
             tpa_last: HashMap::new(),
             combat: HashMap::new(),
             last_pvp: HashMap::new(),
+            tiros: HashMap::new(),
             canais: HashMap::new(),
             avisos_perto: HashMap::new(),
             chat_locked: false,
@@ -1741,6 +1794,8 @@ impl Plugin for Basics {
         context.register_event_handler(OnRespawn, EventPriority::Normal, true)?;
         context.register_event_handler(OnTeleport, EventPriority::Lowest, false)?;
         context.register_event_handler(OnPvp, EventPriority::Highest, false)?;
+        // MINEVATES PATCH: track player-launched projectiles (arrows/tridents) for /ranking kills and combat tag
+        context.register_event_handler(OnLaunch, EventPriority::Normal, false)?;
         context.register_event_handler(OnRtpFall, EventPriority::Normal, true)?;
         context.register_event_handler(OnChat, EventPriority::Normal, true)?;
         context.register_event_handler(OnClick, EventPriority::Normal, true)?;
