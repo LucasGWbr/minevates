@@ -135,6 +135,13 @@ no PR #4877). Por isso o servidor continua aceitando só o Minecraft 26.3.
   O `/clan c` vira `/cc` antes de rodar. Só o `[G]` vai para o Discord; o blocklog guarda os outros como `[perto]` e `[clan TAG]`.
   `livres`, da arena, libera os canais durante a guerra. (`/s` é do `/tphere`.)
   Teste: `tests/bots/canais-chat.sh`.
+- `basics` e `clans`: se o `basics` não consegue gravar o saldo (disco cheio, sem permissão),
+  recusa o `withdraw` de outros plugins com `"error": "could not save"` e volta o saldo em
+  memória, e a falha aparece no log (issue #74). `deposit` e `set` continuam valendo em memória
+  e são gravados no próximo save que der certo, só com a falha no log: quem paga (rewards,
+  quests, crates, `/clan disband`) ignora a recusa e o dinheiro sumiria. O `clans` lê a recusa
+  do `withdraw` como "o Basics não respondeu", não como "sem dinheiro".
+  Teste: `tests/bots/saldo-sem-gravar.sh`.
 - `clans`: fora de guerra a arena é aberta para visita; durante a guerra, quem não luta
   recebe um aviso e um `/spawn` a cada 10 s (antes, a cada segundo, sempre, o que dava
   flood porque o `/spawn` espera 3 s parado).
@@ -186,13 +193,13 @@ não tem cor de tag.
 Arquivos nesta pasta (o nome no servidor é só `<plugin>.wasm`):
 
 - `basics-0.10.1-minevates.wasm`
-  sha256 `2f2b8c68ab8f7e09d802fa9180efd6f9e6b0ada615d79eb73e2a6825fd14a552`
+  sha256 `db2947d156adb214d11c008f54d812533781781a7c4e79e0a3b35d8b3142b057`
 - `blocklog-0.10.1-minevates.wasm`
   sha256 `8ea2f5296251850404e7d407a8dcfd249ed4ae31afffbfc2a881226a5f30ba24`
 - `claims-0.10.1-minevates.wasm`
   sha256 `93d5b920b79cf2654ad85c846fcb35ef5ba2aee7d2a79f1eadc682ad9834d1a0`
 - `clans-0.10.1-minevates.wasm`
-  sha256 `c012382e7be1bdb8951d8f3e4eea44bfe927597692c60e8225fd1dcd0b524f3a`
+  sha256 `2ca77052db8a050e8580d75388533f3b4bc42fa0cfc4c683bc39952083d0fa7b`
 - `eventos-minevates.wasm`
   sha256 `5d7d66be7e51a00c11f9458c76043e1335f0777c3794392b8af90707812a15f9`
 - `graves-0.10.1-minevates.wasm`
