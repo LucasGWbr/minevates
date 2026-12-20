@@ -350,3 +350,53 @@ RSS ainda subia no fim. Num teste curto o mimalloc não segurou menos que o glib
 mostra (crescer por 2 dias) só se confirma lá. Se o mimalloc segurar mais memória no painel,
 o arquivo `malloc-system` volta ao glibc já com as arenas limitadas. Teste de fumaça (`tests/bots/fumaca.sh`, os 12 plugins) passa
 com os dois alocadores no Mac.
+
+0070 (issue #4, ainda não está no painel) os mapas de exploração e de tesouro que saem em baús
+(naufrágios, ruínas oceânicas e acampamentos abandonados) e os 16 itens `*_map` (incluindo os
+vendidos por cartógrafos) agora funcionam e sobrevivem a reinícios do servidor. Os mapas geram
+`map_id`, prévia de água e costa, marcador da estrutura e nome traduzido, e exibem o mapa ao
+segurar na mão. Os pixels e o passo de varredura ficam por jogador (`MapData::color_version` e
+`Player::synced_map_versions` com `PlayerMapState`, espelhando `MapItemSavedData.HoldingPlayer`),
+então reconectar ou passar o mapa para outro jogador preserva a prévia de água e costa em vez de
+mandar só os ícones. Em `MapData::update`, o raio de varredura (`128 / escala`) cai pela metade em
+dimensões com teto (`has_ceiling`, como o Nether) e cada tick percorre só 1/16 das colunas
+(`(x & 15) == (step & 15)`), como no `MapItem.update` do jogo oficial, mantendo a guarda de chunk
+carregado e a correção das cores (`BRIGHTNESS_*`). O parser de loot descartava `exploration_map`,
+`filtered` e `set_name`, e `Player::tick_maps` só sincronizava `filled_map`. Segue
+`ExplorationMapFunction`, `FilteredFunction`, `SetNameFunction`, `MapItem.renderBiomePreviewMap`,
+`MapItem.update`, `MapItemSavedData.createFresh`/`addDecoration` e `Items.java` (`MapItem::new`)
+do jogo oficial 26.3.
+
+Persistência em disco: os mapas (`MapData`) agora são salvos no formato NBT gzip padrão em
+`<mundo>/data/map_<id>.dat` (incluindo pixels, escala, centro, `locked`, `unlimitedTracking` e o
+campo `minevates_decorations` para preservar os marcadores de exploração/tesouro). O carregamento é
+sob demanda em `MapManager::get_map`, com cache negativo para IDs inexistentes; o salvamento roda
+fora da thread do tick no autosave (`save_dirty_async`) e de forma síncrona no `/save-all` e ao
+desligar (`save_dirty`). Na subida, o `map_id` inicial avança além do maior `map_<id>.dat`
+existente (`max_saved_map_id`) para evitar reuso de ID após queda. Volta segura: um binário antigo
+do Pumpkin simplesmente ignora `data/map_*.dat` e `data/minevates_claimed_structures.dat`.
+
+`skip_existing_chunks`: agora é respeitado em `ExplorationMapFunction` e nas trocas de cartógrafo
+(sempre `true`). Quando ativo, a busca ignora chunks já gerados via consulta síncrona somente ao
+cabeçalho da região (`Level::is_chunk_generated_sync`: 4 bytes no Anvil e 8 bytes no Pump, sem
+decodificar o chunk) e também ignora estruturas já marcadas por mapas anteriores, salvas em
+`<mundo>/data/minevates_claimed_structures.dat`. Nos baús de tesouro enterrado (`shipwreck_map`,
+`underwater_ruin_big`, `underwater_ruin_small`), o próprio jogo original 26.3 usa
+`skip_existing_chunks: false`; o `true` vale para mapas de acampamentos abandonados
+(`abandoned_camp_*`) e cartógrafos.
+
+Limitação conhecida: mapas em molduras e componente `MapDecorations` no item ficam para depois.
+
+Medição (`/perfil`, binário Linux release no container `minevates-dev`, mesmo mundo com 441 chunks
+carregados, 1 bot parado em `0.5 120 0.5` segurando mapa de escala 0 com 16.384 pixels preenchidos,
+janela de 21 s / 410 ticks): sem o corte de 1/16 por coluna, a fase `jogadores` custava 0,86 ms/tick
+em média (máx 1,8 ms; `TOTAL do tick` 10,29 ms, MSPT 10,5 ms; `jogadores(1)` no pior tick:
+807,4 µs); com o corte `(x & 15) == (step & 15)`, `jogadores` caiu abaixo do corte de 0,1 ms/tick
+do `/perfil` (`TOTAL do tick` 7,51 ms, MSPT 7,6 ms; `jogadores(1)` no pior tick: 124,6 µs; controle
+sem mapa: 7,85 ms / 37,8 µs no pior tick). Na primeira varredura, o `mcbot` confirmou exatamente
+1.024 pixels/tick (`128×128 / 16`) ao longo de 16 ticks.
+
+Testes: `tests/bots/mapas-exploracao.sh` (6 ok, 0 falhas: inclui reconexão e reinício do servidor
+validando `world/data/map_*.dat`, pixels e ícones via `mcbot`) e testes de unidade em `pumpkin-util`
+(2 ok), `pumpkin-world` (`structure_finder`: 2 ok; `file_manager`: 3 ok) e `pumpkin-core`
+(`world::map`: 8 ok; `world::loot`: 33 ok).
