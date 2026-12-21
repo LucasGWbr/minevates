@@ -147,6 +147,26 @@ if [ -n "$SLOT" ]; then
       }'\'' <<< "$list"
     ' _ "$W/Mao.log"
   fi
+
+  # reinicia o servidor na mesma pasta e confere que data/map_*.dat mantem previa e marcador
+  echo stop >&3
+  for _ in $(seq 30); do kill -0 "$SP" 2>/dev/null || break; sleep 1; done
+  confere "servidor salva arquivo data/map_*.dat" bash -c 'compgen -G "$1/world/data/map_*.dat" > /dev/null' _ "$W"
+  "$PUMPKIN_BIN" < console.in > server2.log 2>&1 &
+  SP=$!
+  for _ in $(seq 120); do grep -q "Server is now running" server2.log && break; sleep 1; done
+  mv server.log server1.log && ln -s server2.log server.log
+
+  rm -f "$W/Mao.log"
+  bot Mao "wait 3; slot 8; wait 4; quit"
+  MAO_PID=$!
+  for _ in $(seq 20); do
+    grep -qE '^MAP [0-9]+ icons=[2-9].*bytes=16384 filled=[1-9]' "$W/Mao.log" 2>/dev/null && break
+    kill -0 "$MAO_PID" 2>/dev/null || break
+    sleep 1
+  done
+  wait "$MAO_PID" 2>/dev/null || true
+  confere "reiniciar o servidor preserva previa e marcador do buried_treasure_map" grep -qE '^MAP [0-9]+ icons=[2-9].*bytes=16384 filled=[1-9]' "$W/Mao.log"
 else
   confere "achou slot do buried_treasure_map no bau" false
 fi

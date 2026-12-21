@@ -412,3 +412,22 @@ também aplica o `locate_offset` do jogo oficial (`[9, 0, 9]` de
 tesouro enterrado e o `/locate` caiam diretamente no baú em `(+9, +9)` do chunk em vez do canto
 `(0, 0)`; o `mcbot` expõe as coordenadas dos ícones em `list=[...]` na linha `MAP`, usado por
 `tests/bots/mapas-exploracao.sh`.
+
+0076 (issue #4, separado do PR do 0075, ainda não está no painel) persistência em disco dos dados
+de mapa e das estruturas já marcadas. Cada mapa finalizado é salvo em
+`<mundo>/data/map_<id>.dat` no formato NBT gzip padrão do jogo oficial (mais o campo
+`minevates_decorations` para preservar marcadores de exploração e tesouro), com carregamento sob
+demanda e cache negativo para IDs inexistentes. No autosave, `MapManager::save_dirty_async` grava
+os mapas alterados fora da thread do tick; no `/save-all` e no desligamento,
+`MapManager::save_dirty` grava de forma síncrona. Ao ligar, o `map_id` inicial avança além de
+`max_saved_map_id` para evitar reutilizar IDs caso o servidor caia antes de gravar o `level.dat`.
+As estruturas já apontadas com `skip_existing_chunks: true` persistem em
+`<mundo>/data/minevates_claimed_structures.dat`. Mapas ainda em `pending` não são gravados até
+serem resolvidos.
+
+Volta segura: um binário antigo ignora `data/map_*.dat` e
+`data/minevates_claimed_structures.dat`.
+
+Testes: `tests/bots/mapas-exploracao.sh` (agora incluindo reinício do servidor) e os 3 testes de
+persistência em `world::map` (`map_data_disk_round_trip_preserves_pixels_and_decorations`,
+`claimed_structures_persist_across_restart`, `pending_map_is_not_saved_until_resolved`).
