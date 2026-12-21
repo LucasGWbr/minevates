@@ -757,11 +757,17 @@ fn main() {
                     let _scale_locked = r.take(2);
                     let icons = if r.take(1).is_some_and(|b| b[0] != 0) { r.varint().unwrap_or(0) } else { 0 };
                     let mut parsed_icons = true;
+                    let mut icon_coords = Vec::new();
                     for _ in 0..icons.max(0) {
-                        if r.varint().is_none() || r.take(3).is_none() || !r.take(1).is_some_and(|b| b[0] == 0) {
+                        let (Some(kind), Some(pos_rot), Some(has_name)) = (r.varint(), r.take(3), r.take(1)) else {
+                            parsed_icons = false;
+                            break;
+                        };
+                        if has_name[0] != 0 {
                             parsed_icons = false;
                             break;
                         }
+                        icon_coords.push(format!("{kind}:{},{}", pos_rot[0] as i8, pos_rot[1] as i8));
                     }
                     if !parsed_icons {
                         println!("MAP {map} icons={icons} (patch not read)");
@@ -774,7 +780,7 @@ fn main() {
                         let sum: u64 = data.iter().map(|b| u64::from(*b)).sum();
                         let filled = data.iter().filter(|b| **b >= 4).count();
                         if icons > 0 {
-                            println!("MAP {map} icons={icons} {cols}x{rows}+{x}+{z} bytes={len} filled={filled} sum={sum}");
+                            println!("MAP {map} icons={icons} {cols}x{rows}+{x}+{z} bytes={len} filled={filled} sum={sum} list=[{}]", icon_coords.join(";"));
                         } else {
                             println!("MAP {map} {cols}x{rows}+{x}+{z} bytes={len} filled={filled} sum={sum}");
                         }

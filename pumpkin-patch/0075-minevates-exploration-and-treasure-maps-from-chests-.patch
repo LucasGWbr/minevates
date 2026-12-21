@@ -9,6 +9,8 @@ Support vanilla 26.3 ExplorationMapFunction, FilteredFunction (map_id + discard)
 Support skip_existing_chunks for ExplorationMapFunction and cartographer trades using a header-only synchronous chunk existence probe (Anvil 4-byte / Pump 8-byte) and in-memory claimed structures for the current session.
 
 Resolve explorer maps asynchronously off the tick thread through a bounded background queue (`MAX_PENDING_EXPLORER_MAPS`) with a per-map deadline (`DEFAULT_EXPLORER_MAP_TIMEOUT`), avoiding tick stalls when opening chests, hoppers, comparators, barrels, or trading with cartographers.
+
+Apply vanilla `StructurePlacement.getLocatePos` `locate_offset` (`[9, 0, 9]` from `structure_set/buried_treasures.json`) for `buried_treasure` via `structure_locate_offset`, so the red X on buried treasure maps and `/locate` point directly to the chest at chunk-local `(+9, +9)` instead of the chunk corner `(0, 0)`.
 ---
  ...umpkin-core/src/command/commands/locate.rs |  118 +-
  ...in-core/src/entity/passive/villager/mod.rs |  112 +-
@@ -16,7 +18,7 @@ Resolve explorer maps asynchronously off the tick thread through a bounded backg
  crates/pumpkin-core/src/server/mod.rs         |    1 +
  .../pumpkin-core/src/world/loot/generation.rs |  112 ++-
  crates/pumpkin-core/src/world/loot/tests.rs   |   62 +
- crates/pumpkin-core/src/world/map.rs          | 1357 ++++++++++++++++++++-
+ crates/pumpkin-core/src/world/map.rs          | 1397 ++++++++++++++++++++-
  ...s/pumpkin-data/src/generated/loot_table.rs |  498 +++++++-
  crates/pumpkin-util/src/loot_table.rs         |   33 +
  crates/pumpkin-util/src/loot_table/parser.rs  |  371 ++++-
@@ -24,10 +26,10 @@ Resolve explorer maps asynchronously off the tick thread through a bounded backg
  crates/pumpkin-world/src/chunk/format/pump.rs |   27 +
  ...pumpkin-world/src/chunk/io/file_manager.rs |   55 +
  crates/pumpkin-world/src/chunk/io/mod.rs      |    6 +
- ...c/generation/generator/structure_finder.rs |  177 +++-
+ ...c/generation/generator/structure_finder.rs |  231 +++-
  crates/pumpkin-world/src/level.rs             |   11 +
- tools/pumpkin-codegen/src/loot_table.rs       |   49 +-
- 17 files changed, 2749 insertions(+), 324 deletions(-)
+ tools/pumpkin-codegen/src/loot_table.rs       |   50 +-
+ 17 files changed, 2841 insertions(+), 327 deletions(-)
 
 diff --git a/crates/pumpkin-core/src/command/commands/locate.rs b/crates/pumpkin-core/src/command/commands/locate.rs
 index 609c3aca5..f8134af33 100644
@@ -1864,7 +1866,7 @@ index f755c178f..0a9f740be 100644
              }
          }
      }
-@@ -198,3 +1140,328 @@ pub fn resolve_map_post_processing(
+@@ -198,3 +1140,368 @@ pub fn resolve_map_post_processing(
      stack.set_data_component(MapIdImpl { id: new_id });
      true
  }
@@ -1989,7 +1991,6 @@ index f755c178f..0a9f740be 100644
 +        assert!(counts.iter().all(|&c| c == 1));
 +    }
 +
-
 +    #[test]
 +    fn biome_preview_aborts_cleanly_when_deadline_is_expired() {
 +        let world_gen = WorldGenerator::Noise(Box::new(VanillaGenerator::new(
@@ -2168,6 +2169,46 @@ index f755c178f..0a9f740be 100644
 +        manager.shutdown_explorer_maps();
 +        assert!(!manager.can_enqueue_explorer_map());
 +        assert!(!manager.enqueue_explorer_map_job(runtime.handle(), Box::new(|| {})));
++    }
++
++    #[test]
++    fn buried_treasure_red_x_lands_on_chest_at_chunk_offset_9_9() {
++        use pumpkin_world::generation::generator::structure_finder::structure_locate_offset;
++
++        let (ox, oy, oz) = structure_locate_offset(StructureKeys::BuriedTreasure);
++        assert_eq!((ox, oy, oz), (9, 0, 9));
++
++        for (cx, cz) in [(10, 5), (-3, -7)] {
++            let corner_x = cx << 4;
++            let corner_z = cz << 4;
++            let chest_x = corner_x + ox;
++            let chest_z = corner_z + oz;
++
++            let mut map = MapData::create_fresh(Dimension::OVERWORLD, chest_x, chest_z, 1, true);
++            map.add_decoration(
++                &MapDecorationType::RED_X,
++                f64::from(chest_x),
++                f64::from(chest_z),
++                TARGET_DECORATION_ROTATION,
++                None,
++            );
++            assert_eq!(map.decorations.len(), 1);
++
++            let scale = (1i32 << map.scale) as f32;
++            let expected_x = clamp_map_coordinate((chest_x - map.center_x) as f32 / scale);
++            let expected_z = clamp_map_coordinate((chest_z - map.center_z) as f32 / scale);
++            let corner_icon_x = clamp_map_coordinate((corner_x - map.center_x) as f32 / scale);
++            let corner_icon_z = clamp_map_coordinate((corner_z - map.center_z) as f32 / scale);
++
++            assert_eq!(
++                (map.decorations[0].x, map.decorations[0].z),
++                (expected_x, expected_z)
++            );
++            assert_ne!(
++                (map.decorations[0].x, map.decorations[0].z),
++                (corner_icon_x, corner_icon_z)
++            );
++        }
 +    }
 +
 +    #[test]
@@ -3481,7 +3522,7 @@ index b57d1e5de..32c895430 100644
                  ) {
                      if nearest
                          .as_ref()
-@@ -131,6 +156,37 @@ pub fn find_nearest_structure_start(
+@@ -131,6 +156,51 @@ pub fn find_nearest_structure_start(
          max_search_radius,
          generator,
          false,
@@ -3518,8 +3559,22 @@ index b57d1e5de..32c895430 100644
 +        deadline,
      )
  }
++
++/// MINEVATES PATCH: vanilla `StructurePlacement.getLocatePos(ChunkPos)` adds
++/// `locate_offset` from `worldgen/structure_set/*.json`. In vanilla 26.3, only
++/// `buried_treasures.json` defines a non-zero offset (`[9, 0, 9]`), matching
++/// `BuriedTreasureStructure` placing the chest at chunk-local `(9, y, 9)`.
++#[must_use]
++pub const fn structure_locate_offset(
++    key: pumpkin_data::structures::StructureKeys,
++) -> (i32, i32, i32) {
++    match key {
++        pumpkin_data::structures::StructureKeys::BuriedTreasure => (9, 0, 9),
++        _ => (0, 0, 0),
++    }
++}
  
-@@ -142,7 +198,17 @@ pub fn find_nearest_structure_start_in_sets(
+@@ -142,7 +212,17 @@ pub fn find_nearest_structure_start_in_sets(
      max_search_radius: i32,
      generator: &WorldGenerator,
  ) -> Option<(BlockPos, pumpkin_data::structures::StructureKeys)> {
@@ -3538,7 +3593,7 @@ index b57d1e5de..32c895430 100644
  
  #[expect(clippy::too_many_lines)]
 +#[allow(clippy::too_many_arguments)]
-@@ -152,6 +218,9 @@ fn search_structure_starts(
+@@ -152,6 +232,9 @@ fn search_structure_starts(
      max_search_radius: i32,
      generator: &WorldGenerator,
      first_in_each_placement: bool,
@@ -3548,7 +3603,7 @@ index b57d1e5de..32c895430 100644
  ) -> Option<(BlockPos, pumpkin_data::structures::StructureKeys)> {
      use crate::{
          biome::BiomeSupplier,
-@@ -207,6 +276,12 @@ fn search_structure_starts(
+@@ -207,6 +290,12 @@ fn search_structure_starts(
                      ) {
                          continue;
                      }
@@ -3561,17 +3616,26 @@ index b57d1e5de..32c895430 100644
  
                      let start_at = |key| {
                          global_cache.get_or_compute_structure_start(key, chunk_x, chunk_z, || {
-@@ -261,6 +336,9 @@ fn search_structure_starts(
+@@ -261,6 +350,16 @@ fn search_structure_starts(
                      .filter(|key| target_structures.contains(key)) else {
                          continue;
                      };
 +                    if should_skip_structure(key, chunk_x, chunk_z) {
 +                        continue;
 +                    }
-                     // Vanilla getLocatePos: chunkPos.getMinBlockX(), 0, chunkPos.getMinBlockZ()
-                     let position = BlockPos::new(chunk_x << 4, 0, chunk_z << 4);
+-                    // Vanilla getLocatePos: chunkPos.getMinBlockX(), 0, chunkPos.getMinBlockZ()
+-                    let position = BlockPos::new(chunk_x << 4, 0, chunk_z << 4);
++                    // MINEVATES PATCH: vanilla `StructurePlacement.getLocatePos(chunkPos)` adds
++                    // `locate_offset` (`[9, 0, 9]` in `structure_set/buried_treasures.json`,
++                    // matching `BuriedTreasureStructure` chest placement at chunk +9, +9).
++                    let (offset_x, offset_y, offset_z) = structure_locate_offset(key);
++                    let position = BlockPos::new(
++                        (chunk_x << 4) + offset_x,
++                        offset_y,
++                        (chunk_z << 4) + offset_z,
++                    );
                      let dx = f64::from(position.0.x - origin.0.x);
-@@ -293,6 +371,8 @@ fn find_nearest_concentric(
+@@ -293,6 +392,8 @@ fn find_nearest_concentric(
      // Kept for potential future bounds / distance validation.
      _rings: &ConcentricRingsStructurePlacement,
      global_cache: &GlobalStructureCache,
@@ -3580,7 +3644,7 @@ index b57d1e5de..32c895430 100644
  ) -> ConcentricSearch {
      // No block, callers run in server tasks and the tick, which shutdown waits on
      let strongholds = match global_cache.try_get_stronghold_chunks() {
-@@ -306,6 +386,13 @@ fn find_nearest_concentric(
+@@ -306,6 +407,13 @@ fn find_nearest_concentric(
  
 +    if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
 +        return ConcentricSearch::Done(None);
@@ -3594,7 +3658,7 @@ index b57d1e5de..32c895430 100644
          .map(|(cx, cz)| {
              // Vanilla getLocatePos: chunkPos.getMinBlockX(), 0, chunkPos.getMinBlockZ()
              let bx = cx << 4;
-@@ -337,6 +424,8 @@ fn find_nearest_random_spread_at_radius(
+@@ -337,6 +445,8 @@ fn find_nearest_random_spread_at_radius(
      world_seed: i64,
      placement: &RandomSpreadStructurePlacement,
      salt: u32,
@@ -3603,7 +3667,7 @@ index b57d1e5de..32c895430 100644
  ) -> Option<FoundStructure> {
      let spacing = placement.spacing;
      let ox = origin.0.x as f64;
-@@ -355,6 +444,12 @@ fn find_nearest_random_spread_at_radius(
+@@ -355,6 +465,12 @@ fn find_nearest_random_spread_at_radius(
  
              let (struct_cx, struct_cz) =
                  get_structure_chunk_in_region(placement, world_seed, rx, rz, salt);
@@ -3616,7 +3680,7 @@ index b57d1e5de..32c895430 100644
  
              // Vanilla getLocatePos: chunkPos.getMinBlockX(), 0, chunkPos.getMinBlockZ()
              let bx = struct_cx << 4;
-@@ -423,4 +518,82 @@ mod test {
+@@ -423,4 +539,111 @@ mod test {
              "no fortress starts in the chunk at {pos:?}"
          );
      }
@@ -3697,6 +3761,35 @@ index b57d1e5de..32c895430 100644
 +        );
 +        assert!(result.is_none());
 +        assert_eq!(chunk_checks, 0);
++    }
++
++    #[test]
++    fn buried_treasure_locate_pos_lands_on_chunk_offset_9_9() {
++        use super::structure_locate_offset;
++
++        assert_eq!(
++            structure_locate_offset(StructureKeys::BuriedTreasure),
++            (9, 0, 9)
++        );
++        assert_eq!(structure_locate_offset(StructureKeys::Fortress), (0, 0, 0));
++
++        let world_gen = WorldGenerator::Noise(Box::new(VanillaGenerator::new(
++            Seed(0),
++            Dimension::OVERWORLD,
++        )));
++        let buried_set = StructureSet::get("buried_treasures")
++            .expect("buried_treasures structure set should exist");
++        let (pos, key) = find_nearest_structure_start(
++            BlockPos::new(0, 64, 0),
++            buried_set,
++            &[StructureKeys::BuriedTreasure],
++            100,
++            &world_gen,
++        )
++        .expect("expected a buried treasure");
++        assert_eq!(key, StructureKeys::BuriedTreasure);
++        assert_eq!(pos.0.x.rem_euclid(16), 9);
++        assert_eq!(pos.0.z.rem_euclid(16), 9);
 +    }
  }
 diff --git a/crates/pumpkin-world/src/level.rs b/crates/pumpkin-world/src/level.rs

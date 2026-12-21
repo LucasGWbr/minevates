@@ -1,8 +1,8 @@
 #!/bin/bash
-# Mapas de exploracao e tesouro (patch 0070): baus geram map_id/item_name e segurar *_map envia CMapItemData.
+# Mapas de exploracao e tesouro (patch 0075): baus geram map_id/item_name e segurar *_map envia CMapItemData.
 source "$(dirname "$0")/lib.sh"
 servidor
-bot Olho "wait 90; quit"
+bot Olho "wait 120; quit"
 c "tp Olho 0.5 120 0.5"; c "gamemode survival Olho"; sleep 2
 c "fill -2 119 -2 3 119 2 minecraft:stone"; c "fill -2 120 -2 3 123 2 minecraft:air"
 c 'setblock 1 120 0 minecraft:chest{LootTable:"minecraft:chests/shipwreck_map"}'
@@ -102,6 +102,51 @@ if [ -n "$SLOT" ]; then
   done
   wait "$MAO_PID" 2>/dev/null || true
   confere "reconectar segurando buried_treasure_map reenvia previa de pixels" grep -qE '^MAP [0-9]+ icons=[2-9].*bytes=16384 filled=[1-9]' "$W/Mao.log"
+
+  LOC=$(ESPERA=2 q "execute positioned 1 120 0 run locate structure minecraft:buried_treasure")
+  COORDS=$(echo "$LOC" | grep -oE '\[[-0-9]+, ~, [-0-9]+\]' | head -1)
+  TX=$(echo "$COORDS" | sed -E 's/\[([-0-9]+), ~, ([-0-9]+)\]/\1/')
+  TZ=$(echo "$COORDS" | sed -E 's/\[([-0-9]+), ~, ([-0-9]+)\]/\2/')
+  confere "locate de buried_treasure cai em +9,+9 do chunk" bash -c '
+    [ -n "$1" ] && [ -n "$2" ] &&
+    [ $(( (($1 % 16) + 16) % 16 )) -eq 9 ] &&
+    [ $(( (($2 % 16) + 16) % 16 )) -eq 9 ]
+  ' _ "$TX" "$TZ"
+
+  if [ -n "$TX" ] && [ -n "$TZ" ]; then
+    rm -f "$W/Mao.log"
+    bot Mao "wait 3; slot 8; wait 8; quit"
+    MAO_PID=$!
+    c "gamemode creative Mao"
+    c "tp Mao $TX 120 $TZ"
+    for _ in $(seq 20); do
+      grep -qE '^MAP [0-9]+ icons=2 .*list=\[' "$W/Mao.log" 2>/dev/null && break
+      kill -0 "$MAO_PID" 2>/dev/null || break
+      sleep 1
+    done
+    wait "$MAO_PID" 2>/dev/null || true
+
+    N_BEFORE=$(wc -l < "$W/server.log")
+    for Y in $(seq 35 85); do
+      echo "execute if block $TX $Y $TZ minecraft:chest" >&3
+    done
+    sleep 2
+    confere "bau de tesouro nasce exatamente na coluna localizada ($TX, y, $TZ)" bash -c 'tail -n +$(( $1 + 1 )) "$2" | grep -q "Test passed"' _ "$N_BEFORE" "$W/server.log"
+
+    confere "X vermelho do mapa coincide com o jogador sobre o bau (|dx|,|dz|<=1)" bash -c '
+      line=$(grep -E "^MAP [0-9]+ icons=2 .*list=\[" "$1" | tail -n 1)
+      [ -n "$line" ] || exit 1
+      list=$(echo "$line" | sed -E "s/.*list=\[([^]]*)\].*/\1/")
+      awk -F";" '\''{
+        if (NF != 2) exit 1
+        split($1, a, ":"); split(a[2], p0, ",")
+        split($2, b, ":"); split(b[2], p1, ",")
+        dx = p0[1] - p1[1]; if (dx < 0) dx = -dx
+        dz = p0[2] - p1[2]; if (dz < 0) dz = -dz
+        exit !(dx <= 1 && dz <= 1)
+      }'\'' <<< "$list"
+    ' _ "$W/Mao.log"
+  fi
 else
   confere "achou slot do buried_treasure_map no bau" false
 fi
