@@ -6,27 +6,28 @@ Subject: [PATCH] minevates: exploration and treasure maps from chests work
 
 Support vanilla 26.3 ExplorationMapFunction, FilteredFunction (map_id + discard), and SetNameFunction (item_name translate) in the loot parser, codegen, and generator. Regenerate loot_table.rs, share explorer map creation with villager trades and /locate using MapItemSavedData.createFresh, addDecoration, and MapItem.renderBiomePreviewMap, sync all MINECRAFT_CLONABLE_MAPS items in Player::tick_maps, and track per-player map state (PlayerMapState with synced_version and step, like vanilla MapItemSavedData.HoldingPlayer) so reconnecting or sharing a map preserves the biome preview and MapData::update scans 1/16 of the columns per tick ((x & 15) == (step & 15)) with half radius under dimensions with a ceiling (e.g. Nether).
 
-Persist map data in vanilla gzip NBT format under <world>/data/map_<id>.dat (plus minevates_decorations so exploration/treasure markers survive restarts), lazy-loaded with a negative cache and saved off the tick thread on autosave and synchronously on /save-all and shutdown, advancing initial map_id past the highest saved map file. Support skip_existing_chunks for ExplorationMapFunction and cartographer trades using a header-only synchronous chunk existence probe (Anvil 4-byte / Pump 8-byte) and persisted claimed structures in <world>/data/minevates_claimed_structures.dat.
+Support skip_existing_chunks for ExplorationMapFunction and cartographer trades using a header-only synchronous chunk existence probe (Anvil 4-byte / Pump 8-byte) and in-memory claimed structures for the current session.
+
+Resolve explorer maps asynchronously off the tick thread through a bounded background queue (`MAX_PENDING_EXPLORER_MAPS`) with a per-map deadline (`DEFAULT_EXPLORER_MAP_TIMEOUT`), avoiding tick stalls when opening chests, hoppers, comparators, barrels, or trading with cartographers.
 ---
- .../src/command/commands/locate.rs            |  118 +-
- .../src/entity/passive/villager/mod.rs        |  112 +-
- crates/pumpkin-core/src/entity/player.rs      |   57 +-
- crates/pumpkin-core/src/server/mod.rs         |   13 +-
- .../pumpkin-core/src/world/loot/generation.rs |  112 +-
+ ...umpkin-core/src/command/commands/locate.rs |  118 +-
+ ...in-core/src/entity/passive/villager/mod.rs |  112 +-
+ crates/pumpkin-core/src/entity/player.rs      |   62 +-
+ crates/pumpkin-core/src/server/mod.rs         |    1 +
+ .../pumpkin-core/src/world/loot/generation.rs |  112 ++-
  crates/pumpkin-core/src/world/loot/tests.rs   |   62 +
- crates/pumpkin-core/src/world/map.rs          | 1177 ++++++++++++++++-
- crates/pumpkin-core/src/world/mod.rs          |    4 +
- .../pumpkin-data/src/generated/loot_table.rs  |  498 ++++++-
+ crates/pumpkin-core/src/world/map.rs          | 1357 ++++++++++++++++++++-
+ ...s/pumpkin-data/src/generated/loot_table.rs |  498 +++++++-
  crates/pumpkin-util/src/loot_table.rs         |   33 +
- crates/pumpkin-util/src/loot_table/parser.rs  |  371 ++++--
- .../pumpkin-world/src/chunk/format/anvil.rs   |   22 +
+ crates/pumpkin-util/src/loot_table/parser.rs  |  371 ++++-
+ ...es/pumpkin-world/src/chunk/format/anvil.rs |   22 +
  crates/pumpkin-world/src/chunk/format/pump.rs |   27 +
- .../src/chunk/io/file_manager.rs              |   55 +
+ ...pumpkin-world/src/chunk/io/file_manager.rs |   55 +
  crates/pumpkin-world/src/chunk/io/mod.rs      |    6 +
- .../generation/generator/structure_finder.rs  |  118 +-
+ ...c/generation/generator/structure_finder.rs |  177 +++-
  crates/pumpkin-world/src/level.rs             |   11 +
  tools/pumpkin-codegen/src/loot_table.rs       |   49 +-
- 18 files changed, 2518 insertions(+), 327 deletions(-)
+ 17 files changed, 2749 insertions(+), 324 deletions(-)
 
 diff --git a/crates/pumpkin-core/src/command/commands/locate.rs b/crates/pumpkin-core/src/command/commands/locate.rs
 index 609c3aca5..f8134af33 100644
@@ -149,7 +150,7 @@ index 609c3aca5..f8134af33 100644
 +                MapStructureSearch::Pending => {
 +                    return Err(STRUCTURE_PENDING_ERROR_TYPE.create_without_context());
 +                }
-+                MapStructureSearch::NotFound => {
++                MapStructureSearch::NotFound | MapStructureSearch::TimedOut => {
 +                    return Err(STRUCTURE_NOT_FOUND_ERROR_TYPE
 +                        .create_without_context(TextComponent::text(searched.printable())));
                  }
@@ -438,9 +439,14 @@ index 011af12c7..ec9ea4307 100644
                  && let Some(map_id_comp) = stack.get_data_component::<MapIdImpl>()
              {
                  let map_id = map_id_comp.id;
-@@ -6886,11 +6905,31 @@ impl Player {
+@@ -6886,11 +6905,36 @@ impl Player {
                      && let Ok(mut map_data) = map_data_arc.try_lock()
                  {
++                    // MINEVATES PATCH: explorer maps resolve structure search and biome preview off-tick;
++                    // wait until the background job finishes before updating pixels or syncing to the client.
++                    if map_data.pending {
++                        continue;
++                    }
                      if !map_data.locked {
 -                        map_data.update(self);
 +                        let step = {
@@ -472,7 +478,7 @@ index 011af12c7..ec9ea4307 100644
                          let scale = 1 << map_data.scale;
                          let pos = self.position();
                          let dx = pos.x - map_data.center_x as f64;
-@@ -6934,7 +6973,7 @@ impl Player {
+@@ -6934,7 +6978,7 @@ impl Player {
                              }
                          }));
  
@@ -481,7 +487,7 @@ index 011af12c7..ec9ea4307 100644
                              columns: 128,
                              rows: 128,
                              x: 0,
-@@ -6950,6 +6989,14 @@ impl Player {
+@@ -6950,6 +6994,14 @@ impl Player {
                              icons: Some(&icons),
                              data,
                          });
@@ -500,51 +506,11 @@ diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/ser
 index 873bff61c..c488c41af 100644
 --- a/crates/pumpkin-core/src/server/mod.rs
 +++ b/crates/pumpkin-core/src/server/mod.rs
-@@ -346,6 +346,12 @@ impl Server {
-                 .map_err(|e| WorldInfoError::IoError(std::io::Error::other(e)))?,
-         );
- 
-+        let map_manager = MapManager::with_data_dir(world_path.join("data"));
-+        let initial_map_id = level_info
-+            .load()
-+            .map_id
-+            .max(map_manager.max_saved_map_id().map_or(0, |id| id.saturating_add(1)));
-+
-         let server = Self {
-             basic_config,
-             advanced_config,
-@@ -360,7 +366,7 @@ impl Server {
-             game_test_state: server_test_manager::GameTestServerState::default(),
-             game_test_driver: server_test_manager::GameTestDriver::default(),
-             enchantment_manager: Arc::new(enchantment::EnchantmentManager::new()),
--            map_id: level_info.load().map_id.into(),
-+            map_id: initial_map_id.into(),
-             worlds: ArcSwap::from_pointee(vec![]),
-             dimensions,
-             command_dispatcher,
-@@ -371,7 +377,7 @@ impl Server {
-             listing,
-             branding: CachedBranding::new(),
-             bossbars: std::sync::Mutex::new(CustomBossbars::new()),
--            map_manager: MapManager::new(),
-+            map_manager,
-             defaultgamemode,
-             player_data_storage,
-             command_storage: std::sync::Mutex::new(std::collections::HashMap::new()),
-@@ -730,6 +736,8 @@ impl Server {
-             return Err(format!("Failed to save world info: {err}"));
-         }
- 
-+        self.map_manager.save_dirty();
-+
-         if let Err(err) = self.player_data_storage.save_all_players(self) {
-             error!("Failed to save player data: {err}");
-             return Err(format!("Failed to save player data: {err}"));
-@@ -1112,6 +1120,7 @@ impl Server {
+@@ -1112,6 +1112,7 @@ impl Server {
              world.shutdown().await;
          }
          self.sync_day_time();
-+        self.map_manager.save_dirty();
++        self.map_manager.shutdown_explorer_maps();
          let level_data = self.level_info.load();
          // then lets save the world info
  
@@ -758,7 +724,7 @@ diff --git a/crates/pumpkin-core/src/world/map.rs b/crates/pumpkin-core/src/worl
 index f755c178f..0a9f740be 100644
 --- a/crates/pumpkin-core/src/world/map.rs
 +++ b/crates/pumpkin-core/src/world/map.rs
-@@ -1,11 +1,71 @@
+@@ -1,11 +1,207 @@
  use crate::entity::player::Player;
 -use dashmap::DashMap;
 +use crate::world::World;
@@ -770,9 +736,6 @@ index f755c178f..0a9f740be 100644
 +use pumpkin_data::map_decoration::MapDecorationType;
 +use pumpkin_data::structures::{StructureKeys, StructurePlacementType, StructureSet};
 +use pumpkin_data::tag::{self, RegistryKey, Taggable};
-+use pumpkin_nbt::compound::NbtCompound;
-+use pumpkin_nbt::nbt_compress::{read_gzip_compound_tag, write_gzip_compound_tag};
-+use pumpkin_nbt::tag::NbtTag;
 +use pumpkin_util::math::{position::BlockPos, sin, vector2::Vector2};
 +use pumpkin_world::biome::BiomeSupplier;
 +use pumpkin_world::generation::biome_coords;
@@ -784,12 +747,12 @@ index f755c178f..0a9f740be 100644
 +use rustc_hash::FxHashMap;
 +use std::borrow::Cow;
 +use std::cmp::Ordering;
-+use std::fs::{self, File};
-+use std::io::BufWriter;
-+use std::path::{Path, PathBuf};
-+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
++use std::collections::VecDeque;
++use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
  use std::sync::{Arc, Mutex};
-+use tracing::{error, warn};
++use std::sync::Condvar;
++use std::time::{Duration, Instant};
++use tracing::warn;
 +
 +pub const MAP_SIZE: i32 = 128;
 +pub const HALF_MAP_SIZE: i32 = 64;
@@ -797,10 +760,11 @@ index f755c178f..0a9f740be 100644
 +
 +const HALF_MAP_DECORATION_SIZE: f32 = 63.0;
 +const TARGET_DECORATION_ROTATION: f64 = 180.0;
-+
-+// MINEVATES PATCH: vanilla 26.3 DataVersion for saved `data/map_<id>.dat` files.
-+const MAP_DATA_VERSION: i32 = 5023;
-+const CLAIMED_STRUCTURES_FILE: &str = "minevates_claimed_structures.dat";
++const DEFAULT_EXPLORER_MAP_TIMEOUT_MS: u64 = 2_000;
++pub const DEFAULT_EXPLORER_MAP_TIMEOUT: Duration =
++    Duration::from_millis(DEFAULT_EXPLORER_MAP_TIMEOUT_MS);
++const MAX_PENDING_EXPLORER_MAPS: usize = 64;
++const EXPLORER_MAP_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 +
 +// Vanilla `MapColor.Brightness` packed ids.
 +const BRIGHTNESS_LOW: u8 = 0;
@@ -809,7 +773,7 @@ index f755c178f..0a9f740be 100644
 +const BRIGHTNESS_LOWEST: u8 = 3;
 +
 +/// MINEVATES PATCH: structure start already targeted by an explorer map with
-+/// `skip_existing_chunks: true`, persisted in `<world>/data/minevates_claimed_structures.dat`.
++/// `skip_existing_chunks: true` (kept in memory for the current session).
 +#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 +struct ClaimedStructure {
 +    dimension: String,
@@ -817,94 +781,173 @@ index f755c178f..0a9f740be 100644
 +    chunk_x: i32,
 +    chunk_z: i32,
 +}
-+
-+struct DirtyMapSnapshot {
-+    maps: Vec<(i32, NbtCompound)>,
-+    claimed: Option<NbtCompound>,
-+}
  
++type ExplorerMapTask = Box<dyn FnOnce() + Send + 'static>;
++
++struct ExplorerQueueState {
++    pending: VecDeque<ExplorerMapTask>,
++    active: usize,
++    shutting_down: bool,
++}
++
++struct ExplorerMapQueue {
++    state: Mutex<ExplorerQueueState>,
++    idle: Condvar,
++}
++
++struct ActiveWorkerGuard<'a> {
++    queue: &'a ExplorerMapQueue,
++    armed: bool,
++}
++
++impl Drop for ActiveWorkerGuard<'_> {
++    fn drop(&mut self) {
++        if !self.armed {
++            return;
++        }
++        let mut state = self
++            .queue
++            .state
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        state.active = state.active.saturating_sub(1);
++        if state.active == 0 && state.pending.is_empty() {
++            self.queue.idle.notify_all();
++        }
++    }
++}
++
++impl ExplorerMapQueue {
++    fn new() -> Self {
++        Self {
++            state: Mutex::new(ExplorerQueueState {
++                pending: VecDeque::new(),
++                active: 0,
++                shutting_down: false,
++            }),
++            idle: Condvar::new(),
++        }
++    }
++
++    fn can_enqueue(&self) -> bool {
++        let state = self
++            .state
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        !state.shutting_down && state.pending.len() < MAX_PENDING_EXPLORER_MAPS
++    }
++
++    fn enqueue(
++        self: &Arc<Self>,
++        runtime: &tokio::runtime::Handle,
++        task: ExplorerMapTask,
++    ) -> bool {
++        let mut state = self
++            .state
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        if state.shutting_down || state.pending.len() >= MAX_PENDING_EXPLORER_MAPS {
++            return false;
++        }
++        state.pending.push_back(task);
++        if state.active == 0 {
++            state.active = 1;
++            let queue = Arc::clone(self);
++            drop(state);
++            runtime.spawn_blocking(move || Self::worker_loop(queue));
++        }
++        true
++    }
++
++    fn worker_loop(queue: Arc<Self>) {
++        let mut guard = ActiveWorkerGuard {
++            queue: &queue,
++            armed: true,
++        };
++        loop {
++            let task = {
++                let mut state = queue
++                    .state
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner);
++                if let Some(task) = state.pending.pop_front() {
++                    task
++                } else {
++                    state.active = state.active.saturating_sub(1);
++                    if state.active == 0 {
++                        queue.idle.notify_all();
++                    }
++                    guard.armed = false;
++                    break;
++                }
++            };
++            task();
++        }
++    }
++
++    fn wait_idle(&self, timeout: Duration) -> bool {
++        let deadline = Instant::now() + timeout;
++        let mut state = self
++            .state
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        loop {
++            if state.active == 0 && state.pending.is_empty() {
++                return true;
++            }
++            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
++                return false;
++            };
++            if remaining.is_zero() {
++                return false;
++            }
++            let (next_state, wait_result) = self
++                .idle
++                .wait_timeout(state, remaining)
++                .unwrap_or_else(std::sync::PoisonError::into_inner);
++            state = next_state;
++            if wait_result.timed_out() && (state.active != 0 || !state.pending.is_empty()) {
++                return false;
++            }
++        }
++    }
++
++    fn shutdown(&self, timeout: Duration) {
++        let _ = self.wait_idle(timeout);
++        let mut state = self
++            .state
++            .lock()
++            .unwrap_or_else(std::sync::PoisonError::into_inner);
++        state.shutting_down = true;
++        state.pending.clear();
++        if state.active == 0 {
++            self.idle.notify_all();
++        }
++    }
++}
++
  pub struct MapManager {
      pub maps: DashMap<i32, Arc<Mutex<MapData>>>,
-+    data_dir: Option<PathBuf>,
-+    missing: DashSet<i32>,
 +    claimed_structures: DashSet<ClaimedStructure>,
-+    claimed_dirty: AtomicBool,
++    explorer_queue: Arc<ExplorerMapQueue>,
++    explorer_map_timeout_ms: AtomicU64,
  }
  
  impl Default for MapManager {
-@@ -19,12 +79,66 @@ impl MapManager {
+@@ -19,6 +215,9 @@ impl MapManager {
      pub fn new() -> Self {
          Self {
              maps: DashMap::new(),
-+            data_dir: None,
-+            missing: DashSet::new(),
 +            claimed_structures: DashSet::new(),
-+            claimed_dirty: AtomicBool::new(false),
++            explorer_queue: Arc::new(ExplorerMapQueue::new()),
++            explorer_map_timeout_ms: AtomicU64::new(DEFAULT_EXPLORER_MAP_TIMEOUT_MS),
          }
      }
  
-+    /// MINEVATES PATCH: creates a map manager backed by `<world>/data` for persistent
-+    /// `map_<id>.dat` files and `minevates_claimed_structures.dat`.
-+    #[must_use]
-+    pub fn with_data_dir(data_dir: PathBuf) -> Self {
-+        let claimed_structures = load_claimed_structures(&data_dir);
-+        Self {
-+            maps: DashMap::new(),
-+            data_dir: Some(data_dir),
-+            missing: DashSet::new(),
-+            claimed_structures,
-+            claimed_dirty: AtomicBool::new(false),
-+        }
-+    }
-+
-+    /// MINEVATES PATCH: returns the highest `id` found in `<data_dir>/map_<id>.dat` so a
-+    /// crash before `level.dat` is flushed cannot reuse an existing map ID.
-+    #[must_use]
-+    pub fn max_saved_map_id(&self) -> Option<i32> {
-+        let dir = self.data_dir.as_ref()?;
-+        let entries = fs::read_dir(dir).ok()?;
-+        entries
-+            .filter_map(Result::ok)
-+            .filter_map(|entry| {
-+                let name = entry.file_name();
-+                let name = name.to_str()?;
-+                let num = name.strip_prefix("map_")?.strip_suffix(".dat")?;
-+                let id = num.parse::<i32>().ok()?;
-+                (id >= 0).then_some(id)
-+            })
-+            .max()
-+    }
-+
-     #[must_use]
-     pub fn get_map(&self, id: i32) -> Option<Arc<Mutex<MapData>>> {
--        self.maps.get(&id).map(|m| m.clone())
-+        if let Some(m) = self.maps.get(&id) {
-+            return Some(m.clone());
-+        }
-+        if self.missing.contains(&id) {
-+            return None;
-+        }
-+        let dir = self.data_dir.as_ref()?;
-+        if let Some(data) = load_map_file(dir, id) {
-+            let map = self
-+                .maps
-+                .entry(id)
-+                .or_insert_with(|| Arc::new(Mutex::new(data)))
-+                .value()
-+                .clone();
-+            Some(map)
-+        } else {
-+            self.missing.insert(id);
-+            None
-+        }
-     }
- 
-     #[must_use]
-@@ -36,22 +150,147 @@ impl MapManager {
+@@ -36,22 +235,131 @@ impl MapManager {
          z: i32,
          scale: i8,
      ) -> Arc<Mutex<MapData>> {
-+        self.missing.remove(&id);
          let map = Arc::new(Mutex::new(MapData::new(dimension, x, z, scale)));
          self.maps.insert(id, map.clone());
          map
@@ -920,7 +963,6 @@ index f755c178f..0a9f740be 100644
 +        scale: i8,
 +        unlimited_tracking: bool,
 +    ) -> Arc<Mutex<MapData>> {
-+        self.missing.remove(&id);
 +        let map = Arc::new(Mutex::new(MapData::create_fresh(
 +            dimension,
 +            origin_x,
@@ -930,6 +972,57 @@ index f755c178f..0a9f740be 100644
 +        )));
 +        self.maps.insert(id, map.clone());
 +        map
++    }
++
++    /// MINEVATES PATCH: inserts a placeholder explorer map while structure search and biome
++    /// preview run off the tick thread.
++    #[must_use]
++    pub fn create_pending_map(
++        &self,
++        id: i32,
++        dimension: Dimension,
++        origin_x: i32,
++        origin_z: i32,
++        scale: i8,
++    ) -> Arc<Mutex<MapData>> {
++        let map = Arc::new(Mutex::new(MapData::create_pending(
++            dimension, origin_x, origin_z, scale,
++        )));
++        self.maps.insert(id, map.clone());
++        map
++    }
++
++    #[must_use]
++    pub fn explorer_map_timeout(&self) -> Duration {
++        Duration::from_millis(self.explorer_map_timeout_ms.load(AtomicOrdering::Relaxed))
++    }
++
++    pub fn set_explorer_map_timeout(&self, timeout: Duration) {
++        let ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
++        self.explorer_map_timeout_ms
++            .store(ms, AtomicOrdering::Relaxed);
++    }
++
++    #[must_use]
++    pub fn can_enqueue_explorer_map(&self) -> bool {
++        self.explorer_queue.can_enqueue()
++    }
++
++    #[must_use]
++    pub fn enqueue_explorer_map_job(
++        &self,
++        runtime: &tokio::runtime::Handle,
++        task: ExplorerMapTask,
++    ) -> bool {
++        self.explorer_queue.enqueue(runtime, task)
++    }
++
++    pub fn wait_for_pending_explorer_maps(&self, timeout: Duration) -> bool {
++        self.explorer_queue.wait_idle(timeout)
++    }
++
++    pub fn shutdown_explorer_maps(&self) {
++        self.explorer_queue.shutdown(EXPLORER_MAP_SHUTDOWN_TIMEOUT);
 +    }
 +
 +    #[must_use]
@@ -955,78 +1048,12 @@ index f755c178f..0a9f740be 100644
 +        chunk_x: i32,
 +        chunk_z: i32,
 +    ) {
-+        if self.claimed_structures.insert(ClaimedStructure {
++        self.claimed_structures.insert(ClaimedStructure {
 +            dimension: dimension.to_owned(),
 +            structure: key.to_name().to_owned(),
 +            chunk_x,
 +            chunk_z,
-+        }) {
-+            self.claimed_dirty.store(true, AtomicOrdering::Release);
-+        }
-+    }
-+
-+    fn snapshot_dirty(&self) -> Option<(PathBuf, DirtyMapSnapshot)> {
-+        let dir = self.data_dir.clone()?;
-+        let mut maps = Vec::new();
-+        for entry in self.maps.iter() {
-+            let id = *entry.key();
-+            if let Ok(mut data) = entry.value().lock()
-+                && data.storage_dirty
-+            {
-+                maps.push((id, data.to_nbt()));
-+                data.storage_dirty = false;
-+            }
-+        }
-+        let claimed = self
-+            .claimed_dirty
-+            .swap(false, AtomicOrdering::AcqRel)
-+            .then(|| serialize_claimed_structures(&self.claimed_structures));
-+
-+        if maps.is_empty() && claimed.is_none() {
-+            return None;
-+        }
-+        Some((dir, DirtyMapSnapshot { maps, claimed }))
-+    }
-+
-+    fn write_snapshot(dir: &Path, snapshot: DirtyMapSnapshot) {
-+        if let Err(err) = fs::create_dir_all(dir) {
-+            error!(
-+                "Failed to create map data directory {}: {err}",
-+                dir.display()
-+            );
-+            return;
-+        }
-+        for (id, nbt) in snapshot.maps {
-+            let path = dir.join(format!("map_{id}.dat"));
-+            if let Err(err) = write_gzip_nbt_atomically(&path, nbt) {
-+                error!("Failed to save map data {}: {err}", path.display());
-+            }
-+        }
-+        if let Some(claimed_nbt) = snapshot.claimed {
-+            let path = dir.join(CLAIMED_STRUCTURES_FILE);
-+            if let Err(err) = write_gzip_nbt_atomically(&path, claimed_nbt) {
-+                error!(
-+                    "Failed to save claimed structures {}: {err}",
-+                    path.display()
-+                );
-+            }
-+        }
-+    }
-+
-+    /// MINEVATES PATCH: synchronously saves all dirty maps and claimed structures to disk
-+    /// (used by `/save-all` and shutdown).
-+    pub fn save_dirty(&self) {
-+        if let Some((dir, snapshot)) = self.snapshot_dirty() {
-+            Self::write_snapshot(&dir, snapshot);
-+        }
-+    }
-+
-+    /// MINEVATES PATCH: snapshots dirty maps and claimed structures and writes them on a
-+    /// blocking Tokio thread so autosave never blocks the tick thread.
-+    pub fn save_dirty_async(&self, runtime: &tokio::runtime::Handle) {
-+        if let Some((dir, snapshot)) = self.snapshot_dirty() {
-+            runtime.spawn_blocking(move || Self::write_snapshot(&dir, snapshot));
-+        }
++        });
 +    }
  }
  
@@ -1042,15 +1069,16 @@ index f755c178f..0a9f740be 100644
      pub decorations: Vec<MapDecoration>,
      pub dirty: bool,
 -    pub fully_updated: bool,
-+    /// MINEVATES PATCH: tracks unsaved changes for disk persistence (`data/map_<id>.dat`).
-+    pub storage_dirty: bool,
++    /// MINEVATES PATCH: true while off-tick explorer map resolution is still running;
++    /// prevents ticking, syncing, or cloning incomplete placeholder data on a cartography table.
++    pub pending: bool,
 +    /// MINEVATES PATCH: incremented whenever pixel colors change so each player receives the full
 +    /// patch on first view, after reconnect, or after any pixel update (vanilla `MapItemSavedData.HoldingPlayer`).
 +    pub color_version: u64,
  }
  
  impl MapData {
-@@ -60,79 +299,398 @@ impl MapData {
+@@ -60,79 +368,312 @@ impl MapData {
          Self {
              scale,
              locked: false,
@@ -1063,124 +1091,25 @@ index f755c178f..0a9f740be 100644
              decorations: Vec::new(),
              dirty: true,
 -            fully_updated: false,
-+            storage_dirty: true,
++            pending: false,
 +            color_version: 1,
          }
      }
  
-+    /// MINEVATES PATCH: serializes this map in vanilla `data/map_<id>.dat` NBT format, plus
-+    /// `minevates_decorations` so exploration/treasure markers survive server restarts.
++    /// MINEVATES PATCH: creates a placeholder explorer map while structure search and biome
++    /// preview run off the tick thread.
 +    #[must_use]
-+    pub fn to_nbt(&self) -> NbtCompound {
-+        let mut data = NbtCompound::new();
-+        data.put_byte("scale", self.scale);
-+        data.put_string("dimension", self.dimension.minecraft_name.to_owned());
-+        data.put_bool("trackingPosition", true);
-+        data.put_bool("unlimitedTracking", self.unlimited_tracking);
-+        data.put_bool("locked", self.locked);
-+        data.put_int("xCenter", self.center_x);
-+        data.put_int("zCenter", self.center_z);
-+        let color_bytes: Box<[i8]> = self.colors.iter().map(|&b| b as i8).collect();
-+        data.put("colors", NbtTag::ByteArray(color_bytes));
-+        data.put_list("banners", Vec::new());
-+        data.put_list("frames", Vec::new());
-+
-+        if !self.decorations.is_empty() {
-+            let decorations = self
-+                .decorations
-+                .iter()
-+                .map(|decoration| {
-+                    let mut entry = NbtCompound::new();
-+                    if let Some(kind) =
-+                        u32::try_from(decoration.icon_type).ok().and_then(MapDecorationType::from_id)
-+                    {
-+                        entry.put_string("type", kind.name.to_owned());
-+                    }
-+                    entry.put_int("icon_type", decoration.icon_type);
-+                    entry.put_byte("x", decoration.x);
-+                    entry.put_byte("z", decoration.z);
-+                    entry.put_byte("direction", decoration.direction);
-+                    if let Some(name) = &decoration.display_name {
-+                        entry.put_string("display_name", name.clone());
-+                    }
-+                    NbtTag::Compound(entry)
-+                })
-+                .collect();
-+            data.put_list("minevates_decorations", decorations);
-+        }
-+
-+        let mut root = NbtCompound::new();
-+        root.put_int("DataVersion", MAP_DATA_VERSION);
-+        root.put_compound("data", data);
-+        root
-+    }
-+
-+    /// MINEVATES PATCH: loads a map from vanilla `data/map_<id>.dat` NBT format.
-+    #[must_use]
-+    pub fn from_nbt(root: &NbtCompound) -> Option<Self> {
-+        let data = root.get_compound("data").unwrap_or(root);
-+        let center_x = data.get_int("xCenter")?;
-+        let center_z = data.get_int("zCenter")?;
-+        let scale = data.get_byte("scale").unwrap_or(0).clamp(0, MAX_SCALE);
-+        let locked = data.get_bool("locked").unwrap_or(false);
-+        let unlimited_tracking = data.get_bool("unlimitedTracking").unwrap_or(false);
-+        let dimension = data
-+            .get_string("dimension")
-+            .and_then(Dimension::from_name)
-+            .cloned()
-+            .unwrap_or(Dimension::OVERWORLD);
-+
-+        let mut colors = Box::new([0u8; (MAP_SIZE * MAP_SIZE) as usize]);
-+        if let Some(bytes) = data.get_byte_array("colors")
-+            && bytes.len() == colors.len()
-+        {
-+            for (dst, &src) in colors.iter_mut().zip(bytes.iter()) {
-+                *dst = src as u8;
-+            }
-+        }
-+
-+        let mut decorations = Vec::new();
-+        if let Some(list) = data.get_list("minevates_decorations") {
-+            for tag in list {
-+                let Some(entry) = tag.extract_compound() else {
-+                    continue;
-+                };
-+                let icon_type = entry
-+                    .get_string("type")
-+                    .and_then(MapDecorationType::from_name)
-+                    .map(|kind| kind.id as i32)
-+                    .or_else(|| entry.get_int("icon_type"));
-+                let (Some(icon_type), Some(x), Some(z), Some(direction)) = (
-+                    icon_type,
-+                    entry.get_byte("x"),
-+                    entry.get_byte("z"),
-+                    entry.get_byte("direction"),
-+                ) else {
-+                    continue;
-+                };
-+                decorations.push(MapDecoration {
-+                    icon_type,
-+                    x,
-+                    z,
-+                    direction,
-+                    display_name: entry.get_string("display_name").map(str::to_owned),
-+                });
-+            }
-+        }
-+
-+        Some(Self {
-+            scale,
-+            locked,
-+            unlimited_tracking,
-+            dimension,
-+            center_x,
-+            center_z,
-+            colors,
-+            decorations,
-+            dirty: false,
-+            storage_dirty: false,
-+            color_version: 1,
-+        })
++    pub fn create_pending(
++        dimension: Dimension,
++        origin_x: i32,
++        origin_z: i32,
++        scale: i8,
++    ) -> Self {
++        let mut data = Self::create_fresh(dimension, origin_x, origin_z, scale, true);
++        data.pending = true;
++        data.dirty = false;
++        data.color_version = 0;
++        data
 +    }
 +
 +    /// MINEVATES PATCH: creates map data with grid-snapped center coordinates, matching vanilla's
@@ -1215,7 +1144,6 @@ index f755c178f..0a9f740be 100644
                  self.colors[idx] = color;
 +                self.color_version = self.color_version.wrapping_add(1);
                  self.dirty = true;
-+                self.storage_dirty = true;
 +            }
 +        }
 +    }
@@ -1244,7 +1172,6 @@ index f755c178f..0a9f740be 100644
 +            display_name,
 +        });
 +        self.dirty = true;
-+        self.storage_dirty = true;
 +    }
 +
 +    /// MINEVATES PATCH: renders coastline and water outlines from the world generator's
@@ -1254,17 +1181,29 @@ index f755c178f..0a9f740be 100644
 +            return;
 +        }
 +        let world_gen = world.level.world_gen();
-+        self.render_biome_preview_from_generator(&world_gen);
++        self.render_biome_preview_from_generator(&world_gen, None);
 +    }
 +
-+    fn render_biome_preview_from_generator(&mut self, world_gen: &WorldGenerator) {
-+        let Some(is_biome_watery) = self.sample_water_on_map_outlines(world_gen) else {
-+            return;
++    fn render_biome_preview_from_generator(
++        &mut self,
++        world_gen: &WorldGenerator,
++        deadline: Option<Instant>,
++    ) -> bool {
++        let Some(is_biome_watery) = self.sample_water_on_map_outlines(world_gen, deadline) else {
++            return false;
 +        };
 +        self.paint_biome_preview(&is_biome_watery);
++        true
 +    }
 +
-+    fn sample_water_on_map_outlines(&self, world_gen: &WorldGenerator) -> Option<Vec<bool>> {
++    fn sample_water_on_map_outlines(
++        &self,
++        world_gen: &WorldGenerator,
++        deadline: Option<Instant>,
++    ) -> Option<Vec<bool>> {
++        if deadline.is_some_and(|limit| Instant::now() >= limit) {
++            return None;
++        }
 +        let mut is_biome_watery = vec![false; (MAP_SIZE * MAP_SIZE) as usize];
 +        let scale = 1i32 << self.scale;
 +        let unscaled_start_x = self.center_x / scale - HALF_MAP_SIZE;
@@ -1277,6 +1216,9 @@ index f755c178f..0a9f740be 100644
 +                let mut prev_bz: Option<i32> = None;
 +
 +                for row in 0..MAP_SIZE {
++                    if deadline.is_some_and(|limit| Instant::now() >= limit) {
++                        return None;
++                    }
 +                    let bz = biome_coords::from_block((unscaled_start_z + row) * scale);
 +                    let row_start = (row * MAP_SIZE) as usize;
 +                    if prev_bz == Some(bz) && row > 0 {
@@ -1488,7 +1430,7 @@ index f755c178f..0a9f740be 100644
  pub struct MapDecoration {
      pub icon_type: i32,
      pub x: i8,
-@@ -141,6 +699,341 @@ pub struct MapDecoration {
+@@ -141,6 +682,401 @@ pub struct MapDecoration {
      pub display_name: Option<String>,
  }
  
@@ -1519,10 +1461,12 @@ index f755c178f..0a9f740be 100644
 +}
 +
 +/// Outcome of [`find_nearest_map_structure`].
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub enum MapStructureSearch {
 +    Found(BlockPos, StructureKeys),
 +    NotFound,
 +    Pending,
++    TimedOut,
 +}
 +
 +/// Index into [`StructureSet::ALL`] of the set a structure belongs to, whose
@@ -1569,103 +1513,6 @@ index f755c178f..0a9f740be 100644
 +    dx.hypot(dz)
 +}
 +
-+fn write_gzip_nbt_atomically(path: &Path, root: NbtCompound) -> std::io::Result<()> {
-+    let tmp = path.with_extension("dat.tmp");
-+    let file = File::create(&tmp)?;
-+    write_gzip_compound_tag(root, BufWriter::new(file))
-+        .map_err(|err| std::io::Error::other(err.to_string()))?;
-+    fs::rename(&tmp, path)
-+}
-+
-+fn load_map_file(dir: &Path, id: i32) -> Option<MapData> {
-+    let path = dir.join(format!("map_{id}.dat"));
-+    let file = match File::open(&path) {
-+        Ok(file) => file,
-+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
-+        Err(err) => {
-+            warn!("Failed to open map data {}: {err}", path.display());
-+            return None;
-+        }
-+    };
-+    let root = match read_gzip_compound_tag(file) {
-+        Ok(root) => root,
-+        Err(err) => {
-+            warn!("Failed to decode map data {}: {err}", path.display());
-+            return None;
-+        }
-+    };
-+    let map = MapData::from_nbt(&root);
-+    if map.is_none() {
-+        warn!("Invalid map data structure in {}", path.display());
-+    }
-+    map
-+}
-+
-+fn serialize_claimed_structures(claimed: &DashSet<ClaimedStructure>) -> NbtCompound {
-+    let entries = claimed
-+        .iter()
-+        .map(|entry| {
-+            let mut item = NbtCompound::new();
-+            item.put_string("dimension", entry.dimension.clone());
-+            item.put_string("structure", entry.structure.clone());
-+            item.put_int("chunk_x", entry.chunk_x);
-+            item.put_int("chunk_z", entry.chunk_z);
-+            NbtTag::Compound(item)
-+        })
-+        .collect();
-+    let mut data = NbtCompound::new();
-+    data.put_list("claimed", entries);
-+    let mut root = NbtCompound::new();
-+    root.put_int("DataVersion", MAP_DATA_VERSION);
-+    root.put_compound("data", data);
-+    root
-+}
-+
-+fn load_claimed_structures(dir: &Path) -> DashSet<ClaimedStructure> {
-+    let result = DashSet::new();
-+    let path = dir.join(CLAIMED_STRUCTURES_FILE);
-+    let file = match File::open(&path) {
-+        Ok(file) => file,
-+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return result,
-+        Err(err) => {
-+            warn!("Failed to open claimed structures {}: {err}", path.display());
-+            return result;
-+        }
-+    };
-+    let root = match read_gzip_compound_tag(file) {
-+        Ok(root) => root,
-+        Err(err) => {
-+            warn!(
-+                "Failed to decode claimed structures {}: {err}",
-+                path.display()
-+            );
-+            return result;
-+        }
-+    };
-+    let data = root.get_compound("data").unwrap_or(&root);
-+    if let Some(list) = data.get_list("claimed") {
-+        for tag in list {
-+            let Some(item) = tag.extract_compound() else {
-+                continue;
-+            };
-+            if let (Some(dimension), Some(structure), Some(chunk_x), Some(chunk_z)) = (
-+                item.get_string("dimension"),
-+                item.get_string("structure"),
-+                item.get_int("chunk_x"),
-+                item.get_int("chunk_z"),
-+            ) {
-+                result.insert(ClaimedStructure {
-+                    dimension: dimension.to_owned(),
-+                    structure: structure.to_owned(),
-+                    chunk_x,
-+                    chunk_z,
-+                });
-+            }
-+        }
-+    }
-+    result
-+}
-+
 +/// Locates the closest structure among `wanted` within `search_radius` regions of `origin`,
 +/// mirroring vanilla's `ChunkGenerator.findNearestMapStructure`.
 +#[must_use]
@@ -1675,6 +1522,27 @@ index f755c178f..0a9f740be 100644
 +    wanted: &[StructureKeys],
 +    search_radius: i32,
 +    skip_existing_chunks: bool,
++) -> MapStructureSearch {
++    find_nearest_map_structure_with_deadline(
++        world,
++        origin,
++        wanted,
++        search_radius,
++        skip_existing_chunks,
++        None,
++    )
++}
++
++/// MINEVATES PATCH: same as [`find_nearest_map_structure`], aborting once `deadline` is reached
++/// so off-tick explorer map jobs cannot run indefinitely.
++#[must_use]
++pub fn find_nearest_map_structure_with_deadline(
++    world: &World,
++    origin: BlockPos,
++    wanted: &[StructureKeys],
++    search_radius: i32,
++    skip_existing_chunks: bool,
++    deadline: Option<Instant>,
 +) -> MapStructureSearch {
 +    let seed = world.level.seed.0;
 +    let world_gen = world.level.world_gen.load_full();
@@ -1711,6 +1579,9 @@ index f755c178f..0a9f740be 100644
 +
 +    let mut found: Option<(BlockPos, StructureKeys)> = None;
 +    for (set_index, keys) in scans {
++        if deadline.is_some_and(|limit| Instant::now() >= limit) {
++            break;
++        }
 +        let set = &StructureSet::ALL[set_index];
 +        let nearest = match &set.placement.placement_type {
 +            StructurePlacementType::ConcentricRings(_) => {
@@ -1732,6 +1603,7 @@ index f755c178f..0a9f740be 100644
 +                                    )
 +                                })
 +                        },
++                        deadline,
 +                    )
 +                });
 +                match search {
@@ -1754,6 +1626,7 @@ index f755c178f..0a9f740be 100644
 +                                .is_structure_claimed(dimension_name, key, cx, cz)
 +                        })
 +                },
++                deadline,
 +            ),
 +        };
 +
@@ -1766,20 +1639,111 @@ index f755c178f..0a9f740be 100644
 +        }
 +    }
 +
-+    found.map_or(MapStructureSearch::NotFound, |(pos, key)| {
++    if let Some((pos, key)) = found {
 +        MapStructureSearch::Found(pos, key)
++    } else if deadline.is_some_and(|limit| Instant::now() >= limit) {
++        MapStructureSearch::TimedOut
++    } else {
++        MapStructureSearch::NotFound
++    }
++}
++
++fn can_locate_any_structure(world_gen: &WorldGenerator, wanted: &[StructureKeys]) -> bool {
++    wanted.iter().any(|&key| {
++        structure_set_containing(key)
++            .is_some_and(|set_index| world_gen.can_locate_structure(set_index, key))
 +    })
++}
++
++struct ExplorerMapJob {
++    map_id: i32,
++    map_arc: Arc<Mutex<MapData>>,
++    dimension: Dimension,
++    decoration: &'static MapDecorationType,
++    zoom: i8,
++    destination: String,
++}
++
++impl ExplorerMapJob {
++    fn apply_result(
++        &self,
++        world_gen: &WorldGenerator,
++        search: MapStructureSearch,
++        deadline: Instant,
++    ) {
++        match search {
++            MapStructureSearch::Found(target, _) => {
++                let mut resolved = MapData::create_fresh(
++                    self.dimension.clone(),
++                    target.0.x,
++                    target.0.z,
++                    self.zoom,
++                    true,
++                );
++                if !resolved.render_biome_preview_from_generator(world_gen, Some(deadline)) {
++                    warn!(
++                        "Explorer map {} ({}) biome preview skipped or timed out",
++                        self.map_id, self.destination
++                    );
++                }
++                resolved.add_decoration(
++                    self.decoration,
++                    f64::from(target.0.x),
++                    f64::from(target.0.z),
++                    TARGET_DECORATION_ROTATION,
++                    None,
++                );
++                let mut map_data = self
++                    .map_arc
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner);
++                let next_version = map_data
++                    .color_version
++                    .max(resolved.color_version)
++                    .wrapping_add(1)
++                    .max(1);
++                *map_data = resolved;
++                map_data.pending = false;
++                map_data.dirty = true;
++                map_data.color_version = next_version;
++            }
++            MapStructureSearch::TimedOut => {
++                warn!(
++                    "Explorer map {} ({}) timed out before locating a structure",
++                    self.map_id, self.destination
++                );
++                let mut map_data = self
++                    .map_arc
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner);
++                map_data.pending = false;
++                map_data.dirty = true;
++                map_data.color_version = map_data.color_version.wrapping_add(1).max(1);
++            }
++            MapStructureSearch::NotFound | MapStructureSearch::Pending => {
++                let mut map_data = self
++                    .map_arc
++                    .lock()
++                    .unwrap_or_else(std::sync::PoisonError::into_inner);
++                map_data.pending = false;
++                map_data.dirty = true;
++                map_data.color_version = map_data.color_version.wrapping_add(1).max(1);
++            }
++        }
++    }
 +}
 +
 +/// MINEVATES PATCH: shared helper for `ExplorationMapFunction` and villager explorer
 +/// maps (vanilla `MapItem.applyNewSavedData`, `MapItem.renderBiomePreviewMap`,
 +/// `MapItemSavedData.createFresh`, and `MapItemSavedData.addDecoration`).
++/// Reserves a pending map ID on the tick thread and resolves structure search and biome
++/// preview on the bounded off-tick explorer map queue.
 +#[must_use]
 +pub fn create_explorer_map_data(
 +    world: &World,
 +    origin: BlockPos,
 +    destination: &str,
-+    decoration: &MapDecorationType,
++    decoration: &'static MapDecorationType,
 +    zoom: i8,
 +    search_radius: i32,
 +    skip_existing_chunks: bool,
@@ -1789,48 +1753,89 @@ index f755c178f..0a9f740be 100644
 +        return None;
 +    }
 +
-+    let MapStructureSearch::Found(target, structure_key) =
-+        find_nearest_map_structure(world, origin, &wanted, search_radius, skip_existing_chunks)
-+    else {
++    let initial_world_gen = world.level.world_gen.load_full();
++    if !can_locate_any_structure(&initial_world_gen, &wanted) {
 +        return None;
-+    };
++    }
 +
 +    let server = world.server.upgrade()?;
-+    if skip_existing_chunks {
-+        server.map_manager.claim_structure(
-+            world.dimension.minecraft_name,
-+            structure_key,
-+            target.0.x >> 4,
-+            target.0.z >> 4,
++    let world_arc = server
++        .worlds
++        .load()
++        .iter()
++        .find(|w| std::ptr::eq(w.as_ref(), world))
++        .cloned()?;
++
++    if !server.map_manager.can_enqueue_explorer_map() {
++        warn!(
++            "Dropping explorer map request ({destination}): pending queue is full or shutting down"
 +        );
++        return None;
 +    }
++
 +    let map_id = server.next_map_id();
-+    let map_arc = server.map_manager.create_fresh_map(
++    let map_arc = server.map_manager.create_pending_map(
 +        map_id,
 +        world.dimension.clone(),
-+        target.0.x,
-+        target.0.z,
++        origin.0.x,
++        origin.0.z,
 +        zoom,
-+        true,
 +    );
-+    let mut map_data = map_arc
-+        .lock()
-+        .unwrap_or_else(std::sync::PoisonError::into_inner);
-+    map_data.render_biome_preview(world);
-+    map_data.add_decoration(
++    let job = ExplorerMapJob {
++        map_id,
++        map_arc,
++        dimension: world.dimension.clone(),
 +        decoration,
-+        f64::from(target.0.x),
-+        f64::from(target.0.z),
-+        TARGET_DECORATION_ROTATION,
-+        None,
++        zoom,
++        destination: destination.to_owned(),
++    };
++    let timeout = server.map_manager.explorer_map_timeout();
++    let server_for_task = server.clone();
++    let destination_owned = destination.to_owned();
++    let enqueued = server.map_manager.enqueue_explorer_map_job(
++        &server.runtime,
++        Box::new(move || {
++            let deadline = Instant::now() + timeout;
++            let search = find_nearest_map_structure_with_deadline(
++                &world_arc,
++                origin,
++                &wanted,
++                search_radius,
++                skip_existing_chunks,
++                Some(deadline),
++            );
++            if skip_existing_chunks
++                && let MapStructureSearch::Found(target, structure_key) = search
++            {
++                server_for_task.map_manager.claim_structure(
++                    world_arc.dimension.minecraft_name,
++                    structure_key,
++                    target.0.x >> 4,
++                    target.0.z >> 4,
++                );
++            }
++            let world_gen = world_arc.level.world_gen.load_full();
++            job.apply_result(&world_gen, search, deadline);
++        }),
 +    );
++    if !enqueued {
++        server.map_manager.maps.remove(&map_id);
++        warn!(
++            "Dropping explorer map {} ({destination_owned}): pending queue is full or shutting down",
++            map_id
++        );
++        return None;
++    }
 +    Some(map_id)
 +}
 +
  /// Resolves `minecraft:map_post_processing` (`MapItem.onCraftedPostProcess`) on a crafted map stack.
  pub fn resolve_map_post_processing(
      stack: &mut pumpkin_data::item_stack::ItemStack,
-@@ -167,13 +1060,14 @@ pub fn resolve_map_post_processing(
+@@ -167,13 +1103,17 @@ pub fn resolve_map_post_processing(
++    if orig.pending {
++        return false;
++    }
      let new_id = server.next_map_id();
      match post {
          MapPostProcessing::Scale => {
@@ -1847,7 +1852,7 @@ index f755c178f..0a9f740be 100644
              );
          }
          MapPostProcessing::Lock => {
-@@ -186,9 +1080,12 @@ pub fn resolve_map_post_processing(
+@@ -186,9 +1126,11 @@ pub fn resolve_map_post_processing(
              );
              if let Ok(mut new_map) = new_arc.try_lock() {
                  new_map.locked = true;
@@ -1856,11 +1861,10 @@ index f755c178f..0a9f740be 100644
 +                new_map.color_version = new_map.color_version.wrapping_add(1);
                  new_map.decorations.clone_from(&orig.decorations);
                  new_map.dirty = true;
-+                new_map.storage_dirty = true;
              }
          }
      }
-@@ -198,3 +1095,191 @@ pub fn resolve_map_post_processing(
+@@ -198,3 +1140,328 @@ pub fn resolve_map_post_processing(
      stack.set_data_component(MapIdImpl { id: new_id });
      true
  }
@@ -1930,7 +1934,7 @@ index f755c178f..0a9f740be 100644
 +            Dimension::OVERWORLD,
 +        )));
 +        let mut map = MapData::create_fresh(Dimension::OVERWORLD, 0, 0, 2, true);
-+        map.render_biome_preview_from_generator(&world_gen);
++        assert!(map.render_biome_preview_from_generator(&world_gen, None));
 +
 +        let orange_base = MapColor::COLOR_ORANGE.id;
 +        let brown_base = MapColor::COLOR_BROWN.id;
@@ -1985,66 +1989,204 @@ index f755c178f..0a9f740be 100644
 +        assert!(counts.iter().all(|&c| c == 1));
 +    }
 +
+
 +    #[test]
-+    fn map_data_disk_round_trip_preserves_pixels_and_decorations() {
-+        let dir = tempfile::TempDir::new().unwrap();
-+        let manager = MapManager::with_data_dir(dir.path().to_path_buf());
-+        let map_arc = manager.create_fresh_map(7, Dimension::OVERWORLD, 128, -64, 1, true);
-+        let expected_colors;
-+        let expected_decorations;
-+        let expected_center;
-+        {
-+            let mut map = map_arc.lock().unwrap();
-+            map.set_color(10, 20, MapColor::COLOR_ORANGE.id * 4 + BRIGHTNESS_HIGH);
-+            map.set_color(11, 20, MapColor::COLOR_BROWN.id * 4 + BRIGHTNESS_LOW);
-+            map.add_decoration(
-+                &MapDecorationType::RED_X,
-+                128.0,
-+                -64.0,
-+                TARGET_DECORATION_ROTATION,
-+                Some("Tesouro".to_owned()),
-+            );
-+            map.locked = true;
-+            expected_colors = map.colors.clone();
-+            expected_decorations = map.decorations.clone();
-+            expected_center = (map.center_x, map.center_z);
-+        }
-+        manager.save_dirty();
++    fn biome_preview_aborts_cleanly_when_deadline_is_expired() {
++        let world_gen = WorldGenerator::Noise(Box::new(VanillaGenerator::new(
++            Seed(0),
++            Dimension::OVERWORLD,
++        )));
++        let mut map = MapData::create_fresh(Dimension::OVERWORLD, 0, 0, 2, true);
++        let expired = Instant::now()
++            .checked_sub(Duration::from_secs(1))
++            .unwrap_or_else(Instant::now);
 +
-+        let reloaded = MapManager::with_data_dir(dir.path().to_path_buf());
-+        assert_eq!(reloaded.max_saved_map_id(), Some(7));
-+        let loaded_arc = reloaded.get_map(7).expect("saved map should reload");
-+        let loaded = loaded_arc.lock().unwrap();
-+        assert_eq!(loaded.scale, 1);
-+        assert!(loaded.locked);
-+        assert!(loaded.unlimited_tracking);
-+        assert_eq!(loaded.dimension, Dimension::OVERWORLD);
-+        assert_eq!((loaded.center_x, loaded.center_z), expected_center);
-+        assert_eq!(loaded.colors, expected_colors);
-+        assert_eq!(loaded.decorations, expected_decorations);
-+        assert!(!loaded.storage_dirty);
++        assert!(!map.render_biome_preview_from_generator(&world_gen, Some(expired)));
++        assert!(map.colors.iter().all(|&c| c == 0));
 +    }
 +
 +    #[test]
-+    fn claimed_structures_persist_across_restart() {
-+        let dir = tempfile::TempDir::new().unwrap();
-+        let manager = MapManager::with_data_dir(dir.path().to_path_buf());
++    fn pending_map_transitions_to_resolved_on_apply_result() {
++        let manager = MapManager::new();
++        let map_arc = manager.create_pending_map(9, Dimension::OVERWORLD, 0, 0, 2);
++        {
++            let map = map_arc.lock().unwrap();
++            assert!(map.pending);
++            assert_eq!(map.color_version, 0);
++        }
++
++        let world_gen = WorldGenerator::Noise(Box::new(VanillaGenerator::new(
++            Seed(0),
++            Dimension::OVERWORLD,
++        )));
++        let job = ExplorerMapJob {
++            map_id: 9,
++            map_arc: map_arc.clone(),
++            dimension: Dimension::OVERWORLD,
++            decoration: &MapDecorationType::MANSION,
++            zoom: 2,
++            destination: "minecraft:mansion".to_owned(),
++        };
++        job.apply_result(
++            &world_gen,
++            MapStructureSearch::Found(BlockPos::new(16, 0, 32), StructureKeys::Mansion),
++            Instant::now() + Duration::from_secs(10),
++        );
++        {
++            let map = map_arc.lock().unwrap();
++            assert!(!map.pending);
++            assert!(map.dirty);
++            assert!(map.color_version >= 1);
++            assert_eq!(map.decorations.len(), 1);
++        }
++    }
++
++    #[test]
++    fn explorer_map_queue_resolves_off_tick_and_respects_timeout() {
++        let runtime = tokio::runtime::Builder::new_multi_thread()
++            .worker_threads(1)
++            .enable_all()
++            .build()
++            .unwrap();
++        let manager = MapManager::new();
++        let world_gen = Arc::new(WorldGenerator::Noise(Box::new(VanillaGenerator::new(
++            Seed(0),
++            Dimension::THE_NETHER,
++        ))));
++        let origin = BlockPos::new(11 * 16, 64, -14 * 16);
++
++        let found_arc =
++            manager.create_pending_map(1, Dimension::THE_NETHER, origin.0.x, origin.0.z, 2);
++        let found_job = ExplorerMapJob {
++            map_id: 1,
++            map_arc: found_arc.clone(),
++            dimension: Dimension::THE_NETHER,
++            decoration: &MapDecorationType::RED_X,
++            zoom: 2,
++            destination: "minecraft:fortress".to_owned(),
++        };
++        let wg_found = Arc::clone(&world_gen);
++        assert!(manager.enqueue_explorer_map_job(
++            runtime.handle(),
++            Box::new(move || {
++                let deadline = Instant::now() + Duration::from_secs(10);
++                let search = match find_nearest_structure_start_filtered(
++                    origin,
++                    &StructureSet::NETHER_COMPLEXES,
++                    &[StructureKeys::Fortress],
++                    100,
++                    &wg_found,
++                    |_, _| false,
++                    |_, _, _| false,
++                    Some(deadline),
++                ) {
++                    Some((pos, key)) => MapStructureSearch::Found(pos, key),
++                    None => MapStructureSearch::NotFound,
++                };
++                found_job.apply_result(&wg_found, search, deadline);
++            }),
++        ));
++        assert!(manager.wait_for_pending_explorer_maps(Duration::from_secs(10)));
++        {
++            let map = found_arc.lock().unwrap();
++            assert!(!map.pending);
++            assert_eq!(map.decorations.len(), 1);
++        }
++
++        let timed_out_arc =
++            manager.create_pending_map(2, Dimension::THE_NETHER, origin.0.x, origin.0.z, 2);
++        let timed_out_job = ExplorerMapJob {
++            map_id: 2,
++            map_arc: timed_out_arc.clone(),
++            dimension: Dimension::THE_NETHER,
++            decoration: &MapDecorationType::RED_X,
++            zoom: 2,
++            destination: "minecraft:fortress".to_owned(),
++        };
++        let wg_timeout = Arc::clone(&world_gen);
++        assert!(manager.enqueue_explorer_map_job(
++            runtime.handle(),
++            Box::new(move || {
++                let expired = Instant::now()
++                    .checked_sub(Duration::from_secs(1))
++                    .unwrap_or_else(Instant::now);
++                let search = match find_nearest_structure_start_filtered(
++                    origin,
++                    &StructureSet::NETHER_COMPLEXES,
++                    &[StructureKeys::Fortress],
++                    100,
++                    &wg_timeout,
++                    |_, _| false,
++                    |_, _, _| false,
++                    Some(expired),
++                ) {
++                    Some((pos, key)) => MapStructureSearch::Found(pos, key),
++                    None => MapStructureSearch::TimedOut,
++                };
++                timed_out_job.apply_result(&wg_timeout, search, expired);
++            }),
++        ));
++        assert!(manager.wait_for_pending_explorer_maps(Duration::from_secs(5)));
++        {
++            let map = timed_out_arc.lock().unwrap();
++            assert!(!map.pending);
++            assert!(map.decorations.is_empty());
++        }
++    }
++
++    #[test]
++    fn explorer_map_queue_enforces_pending_limit_and_shutdown() {
++        let runtime = tokio::runtime::Builder::new_multi_thread()
++            .worker_threads(1)
++            .enable_all()
++            .build()
++            .unwrap();
++        let manager = MapManager::new();
++        let (started_tx, started_rx) = std::sync::mpsc::channel();
++        let (release_tx, release_rx) = std::sync::mpsc::channel();
++        let release_rx = Arc::new(Mutex::new(release_rx));
++        let release_rx_worker = Arc::clone(&release_rx);
++
++        assert!(manager.enqueue_explorer_map_job(
++            runtime.handle(),
++            Box::new(move || {
++                let _ = started_tx.send(());
++                let _ = release_rx_worker.lock().unwrap().recv();
++            }),
++        ));
++        started_rx
++            .recv_timeout(Duration::from_secs(5))
++            .expect("worker should start first task");
++
++        for _ in 0..MAX_PENDING_EXPLORER_MAPS {
++            assert!(manager.enqueue_explorer_map_job(runtime.handle(), Box::new(|| {})));
++        }
++        assert!(!manager.can_enqueue_explorer_map());
++        assert!(!manager.enqueue_explorer_map_job(runtime.handle(), Box::new(|| {})));
++
++        let _ = release_tx.send(());
++        manager.shutdown_explorer_maps();
++        assert!(!manager.can_enqueue_explorer_map());
++        assert!(!manager.enqueue_explorer_map_job(runtime.handle(), Box::new(|| {})));
++    }
++
++    #[test]
++    fn claimed_structures_track_claimed_starts_in_memory() {
++        let manager = MapManager::new();
 +        manager.claim_structure(
 +            Dimension::OVERWORLD.minecraft_name,
 +            StructureKeys::AbandonedCampForest,
 +            12,
 +            -8,
 +        );
-+        manager.save_dirty();
 +
-+        let reloaded = MapManager::with_data_dir(dir.path().to_path_buf());
-+        assert!(reloaded.is_structure_claimed(
++        assert!(manager.is_structure_claimed(
 +            Dimension::OVERWORLD.minecraft_name,
 +            StructureKeys::AbandonedCampForest,
 +            12,
 +            -8,
 +        ));
-+        assert!(!reloaded.is_structure_claimed(
++        assert!(!manager.is_structure_claimed(
 +            Dimension::OVERWORLD.minecraft_name,
 +            StructureKeys::AbandonedCampForest,
 +            13,
@@ -2052,21 +2194,6 @@ index f755c178f..0a9f740be 100644
 +        ));
 +    }
 +}
-diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/world/mod.rs
-index 291104cc6..2ec1b0087 100644
---- a/crates/pumpkin-core/src/world/mod.rs
-+++ b/crates/pumpkin-core/src/world/mod.rs
-@@ -2781,6 +2781,10 @@ impl World {
-                     {
-                         error!("Failed to save POI: {e}");
-                     }
-+                    // MINEVATES PATCH: persist dirty maps and claimed structures off the tick thread on autosave.
-+                    if let Some(server) = self.server.upgrade() {
-+                        server.map_manager.save_dirty_async(&server.runtime);
-+                    }
-                 }
-             }
-             level_time.time_of_day
 diff --git a/crates/pumpkin-data/src/generated/loot_table.rs b/crates/pumpkin-data/src/generated/loot_table.rs
 index 15b836cc3..8ae7f9015 100644
 --- a/crates/pumpkin-data/src/generated/loot_table.rs
@@ -3306,7 +3433,7 @@ diff --git a/crates/pumpkin-world/src/generation/generator/structure_finder.rs b
 index b57d1e5de..32c895430 100644
 --- a/crates/pumpkin-world/src/generation/generator/structure_finder.rs
 +++ b/crates/pumpkin-world/src/generation/generator/structure_finder.rs
-@@ -39,6 +39,26 @@ pub fn find_nearest_structure(
+@@ -39,6 +39,29 @@ pub fn find_nearest_structure(
      max_search_radius: i32,
      world_seed: i64,
      global_cache: &GlobalStructureCache,
@@ -3318,11 +3445,13 @@ index b57d1e5de..32c895430 100644
 +        world_seed,
 +        global_cache,
 +        |_, _| false,
++        None,
 +    )
 +}
 +
 +/// MINEVATES PATCH: same as [`find_nearest_structure`], skipping candidate chunks rejected by
-+/// `should_skip_chunk` (for `skip_existing_chunks`).
++/// `should_skip_chunk` (for `skip_existing_chunks`) and aborting once `deadline` is reached.
++#[allow(clippy::too_many_arguments)]
 +pub fn find_nearest_structure_filtered(
 +    origin: BlockPos,
 +    placements: &[&StructurePlacement],
@@ -3330,39 +3459,44 @@ index b57d1e5de..32c895430 100644
 +    world_seed: i64,
 +    global_cache: &GlobalStructureCache,
 +    mut should_skip_chunk: impl FnMut(i32, i32) -> bool,
++    deadline: Option<std::time::Instant>,
  ) -> StructureSearch {
      if placements.is_empty() {
          return StructureSearch::NotFound;
-@@ -49,7 +69,7 @@ pub fn find_nearest_structure(
+@@ -49,7 +72,7 @@ pub fn find_nearest_structure(
      // ── Pass 1: Concentric-rings (strongholds) ──────────────────────────────
      for p in placements {
          if let StructurePlacementType::ConcentricRings(rings) = &p.placement_type {
 -            match find_nearest_concentric(origin, rings, global_cache) {
-+            match find_nearest_concentric(origin, rings, global_cache, &mut should_skip_chunk) {
++            match find_nearest_concentric(origin, rings, global_cache, &mut should_skip_chunk, deadline) {
                  ConcentricSearch::Pending => return StructureSearch::Pending,
                  ConcentricSearch::Done(Some(found))
                      if nearest
-@@ -88,6 +108,7 @@ pub fn find_nearest_structure(
+@@ -88,6 +111,8 @@ pub fn find_nearest_structure(
                      world_seed,
                      placement,
                      *salt,
 +                    &mut should_skip_chunk,
++                    deadline,
                  ) {
                      if nearest
                          .as_ref()
-@@ -131,6 +152,32 @@ pub fn find_nearest_structure_start(
+@@ -131,6 +156,37 @@ pub fn find_nearest_structure_start(
          max_search_radius,
          generator,
          false,
 +        |_, _| false,
 +        |_, _, _| false,
++        None,
 +    )
 +}
 +
 +/// MINEVATES PATCH: same as [`find_nearest_structure_start`], skipping chunks rejected by
-+/// `should_skip_chunk` (before structure generation) and starts rejected by
-+/// `should_skip_structure` (after selecting the winning structure in the set).
++/// `should_skip_chunk` (before structure generation), starts rejected by
++/// `should_skip_structure` (after selecting the winning structure in the set), and aborting
++/// once `deadline` is reached.
 +#[must_use]
++#[allow(clippy::too_many_arguments)]
 +pub fn find_nearest_structure_start_filtered(
 +    origin: BlockPos,
 +    structure_set: &StructureSet,
@@ -3371,6 +3505,7 @@ index b57d1e5de..32c895430 100644
 +    generator: &WorldGenerator,
 +    should_skip_chunk: impl FnMut(i32, i32) -> bool,
 +    should_skip_structure: impl FnMut(pumpkin_data::structures::StructureKeys, i32, i32) -> bool,
++    deadline: Option<std::time::Instant>,
 +) -> Option<(BlockPos, pumpkin_data::structures::StructureKeys)> {
 +    search_structure_starts(
 +        origin,
@@ -3380,10 +3515,11 @@ index b57d1e5de..32c895430 100644
 +        false,
 +        should_skip_chunk,
 +        should_skip_structure,
++        deadline,
      )
  }
  
-@@ -142,7 +189,15 @@ pub fn find_nearest_structure_start_in_sets(
+@@ -142,7 +198,17 @@ pub fn find_nearest_structure_start_in_sets(
      max_search_radius: i32,
      generator: &WorldGenerator,
  ) -> Option<(BlockPos, pumpkin_data::structures::StructureKeys)> {
@@ -3396,30 +3532,36 @@ index b57d1e5de..32c895430 100644
 +        true,
 +        |_, _| false,
 +        |_, _, _| false,
++        None,
 +    )
  }
  
  #[expect(clippy::too_many_lines)]
-@@ -152,6 +207,8 @@ fn search_structure_starts(
++#[allow(clippy::too_many_arguments)]
+@@ -152,6 +218,9 @@ fn search_structure_starts(
      max_search_radius: i32,
      generator: &WorldGenerator,
      first_in_each_placement: bool,
 +    mut should_skip_chunk: impl FnMut(i32, i32) -> bool,
 +    mut should_skip_structure: impl FnMut(pumpkin_data::structures::StructureKeys, i32, i32) -> bool,
++    deadline: Option<std::time::Instant>,
  ) -> Option<(BlockPos, pumpkin_data::structures::StructureKeys)> {
      use crate::{
          biome::BiomeSupplier,
-@@ -207,6 +264,9 @@ fn search_structure_starts(
+@@ -207,6 +276,12 @@ fn search_structure_starts(
                      ) {
                          continue;
                      }
++                    if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
++                        return None;
++                    }
 +                    if should_skip_chunk(chunk_x, chunk_z) {
 +                        continue;
 +                    }
  
                      let start_at = |key| {
                          global_cache.get_or_compute_structure_start(key, chunk_x, chunk_z, || {
-@@ -261,6 +321,9 @@ fn search_structure_starts(
+@@ -261,6 +336,9 @@ fn search_structure_starts(
                      .filter(|key| target_structures.contains(key)) else {
                          continue;
                      };
@@ -3429,41 +3571,52 @@ index b57d1e5de..32c895430 100644
                      // Vanilla getLocatePos: chunkPos.getMinBlockX(), 0, chunkPos.getMinBlockZ()
                      let position = BlockPos::new(chunk_x << 4, 0, chunk_z << 4);
                      let dx = f64::from(position.0.x - origin.0.x);
-@@ -293,6 +356,7 @@ fn find_nearest_concentric(
+@@ -293,6 +371,8 @@ fn find_nearest_concentric(
      // Kept for potential future bounds / distance validation.
      _rings: &ConcentricRingsStructurePlacement,
      global_cache: &GlobalStructureCache,
 +    should_skip_chunk: &mut impl FnMut(i32, i32) -> bool,
++    deadline: Option<std::time::Instant>,
  ) -> ConcentricSearch {
      // No block, callers run in server tasks and the tick, which shutdown waits on
      let strongholds = match global_cache.try_get_stronghold_chunks() {
-@@ -306,6 +370,7 @@ fn find_nearest_concentric(
+@@ -306,6 +386,13 @@ fn find_nearest_concentric(
  
++    if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
++        return ConcentricSearch::Done(None);
++    }
      strongholds
          .iter()
-+        .filter(|&&(cx, cz)| !should_skip_chunk(cx, cz))
++        .filter(|&&(cx, cz)| {
++            !deadline.is_some_and(|limit| std::time::Instant::now() >= limit)
++                && !should_skip_chunk(cx, cz)
++        })
          .map(|(cx, cz)| {
              // Vanilla getLocatePos: chunkPos.getMinBlockX(), 0, chunkPos.getMinBlockZ()
              let bx = cx << 4;
-@@ -337,6 +402,7 @@ fn find_nearest_random_spread_at_radius(
+@@ -337,6 +424,8 @@ fn find_nearest_random_spread_at_radius(
      world_seed: i64,
      placement: &RandomSpreadStructurePlacement,
      salt: u32,
 +    should_skip_chunk: &mut impl FnMut(i32, i32) -> bool,
++    deadline: Option<std::time::Instant>,
  ) -> Option<FoundStructure> {
      let spacing = placement.spacing;
      let ox = origin.0.x as f64;
-@@ -355,6 +421,9 @@ fn find_nearest_random_spread_at_radius(
+@@ -355,6 +444,12 @@ fn find_nearest_random_spread_at_radius(
  
              let (struct_cx, struct_cz) =
                  get_structure_chunk_in_region(placement, world_seed, rx, rz, salt);
++            if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
++                return None;
++            }
 +            if should_skip_chunk(struct_cx, struct_cz) {
 +                continue;
 +            }
  
              // Vanilla getLocatePos: chunkPos.getMinBlockX(), 0, chunkPos.getMinBlockZ()
              let bx = struct_cx << 4;
-@@ -423,4 +492,49 @@ mod test {
+@@ -423,4 +518,82 @@ mod test {
              "no fortress starts in the chunk at {pos:?}"
          );
      }
@@ -3496,6 +3649,7 @@ index b57d1e5de..32c895430 100644
 +            &world_gen,
 +            |cx, cz| (cx, cz) == first_chunk,
 +            |_, _, _| false,
++            None,
 +        )
 +        .expect("expected a second fortress when skipping first chunk");
 +        assert_ne!(after_chunk_skip, first_pos);
@@ -3508,9 +3662,41 @@ index b57d1e5de..32c895430 100644
 +            &world_gen,
 +            |_, _| false,
 +            |key, cx, cz| key == first_key && (cx, cz) == first_chunk,
++            None,
 +        )
 +        .expect("expected a second fortress when skipping first claimed start");
 +        assert_ne!(after_claim_skip, first_pos);
++    }
++
++    #[test]
++    fn filtered_search_aborts_when_deadline_is_expired() {
++        use super::find_nearest_structure_start_filtered;
++
++        let world_gen = WorldGenerator::Noise(Box::new(VanillaGenerator::new(
++            Seed(0),
++            Dimension::THE_NETHER,
++        )));
++        let origin = BlockPos::new(11 * 16, 64, -14 * 16);
++        let expired = std::time::Instant::now()
++            .checked_sub(std::time::Duration::from_secs(1))
++            .unwrap_or_else(std::time::Instant::now);
++        let mut chunk_checks = 0usize;
++
++        let result = find_nearest_structure_start_filtered(
++            origin,
++            &StructureSet::NETHER_COMPLEXES,
++            &[StructureKeys::Fortress],
++            100,
++            &world_gen,
++            |_, _| {
++                chunk_checks += 1;
++                false
++            },
++            |_, _, _| false,
++            Some(expired),
++        );
++        assert!(result.is_none());
++        assert_eq!(chunk_checks, 0);
 +    }
  }
 diff --git a/crates/pumpkin-world/src/level.rs b/crates/pumpkin-world/src/level.rs

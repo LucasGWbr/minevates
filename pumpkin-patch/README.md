@@ -353,7 +353,7 @@ com os dois alocadores no Mac.
 
 0070 (issue #4, ainda não está no painel) os mapas de exploração e de tesouro que saem em baús
 (naufrágios, ruínas oceânicas e acampamentos abandonados) e os 16 itens `*_map` (incluindo os
-vendidos por cartógrafos) agora funcionam e sobrevivem a reinícios do servidor. Os mapas geram
+vendidos por cartógrafos) agora funcionam. Os mapas geram
 `map_id`, prévia de água e costa, marcador da estrutura e nome traduzido, e exibem o mapa ao
 segurar na mão. Os pixels e o passo de varredura ficam por jogador (`MapData::color_version` e
 `Player::synced_map_versions` com `PlayerMapState`, espelhando `MapItemSavedData.HoldingPlayer`),
@@ -367,23 +367,30 @@ carregado e a correção das cores (`BRIGHTNESS_*`). O parser de loot descartava
 `MapItem.update`, `MapItemSavedData.createFresh`/`addDecoration` e `Items.java` (`MapItem::new`)
 do jogo oficial 26.3.
 
-Persistência em disco: os mapas (`MapData`) agora são salvos no formato NBT gzip padrão em
-`<mundo>/data/map_<id>.dat` (incluindo pixels, escala, centro, `locked`, `unlimitedTracking` e o
-campo `minevates_decorations` para preservar os marcadores de exploração/tesouro). O carregamento é
-sob demanda em `MapManager::get_map`, com cache negativo para IDs inexistentes; o salvamento roda
-fora da thread do tick no autosave (`save_dirty_async`) e de forma síncrona no `/save-all` e ao
-desligar (`save_dirty`). Na subida, o `map_id` inicial avança além do maior `map_<id>.dat`
-existente (`max_saved_map_id`) para evitar reuso de ID após queda. Volta segura: um binário antigo
-do Pumpkin simplesmente ignora `data/map_*.dat` e `data/minevates_claimed_structures.dat`.
-
 `skip_existing_chunks`: agora é respeitado em `ExplorationMapFunction` e nas trocas de cartógrafo
 (sempre `true`). Quando ativo, a busca ignora chunks já gerados via consulta síncrona somente ao
 cabeçalho da região (`Level::is_chunk_generated_sync`: 4 bytes no Anvil e 8 bytes no Pump, sem
-decodificar o chunk) e também ignora estruturas já marcadas por mapas anteriores, salvas em
-`<mundo>/data/minevates_claimed_structures.dat`. Nos baús de tesouro enterrado (`shipwreck_map`,
-`underwater_ruin_big`, `underwater_ruin_small`), o próprio jogo original 26.3 usa
+decodificar o chunk) e também ignora estruturas já marcadas por mapas anteriores, mantidas **em
+memória durante a sessão** (`claimed_structures`; a persistência em disco em `data/map_*.dat` e
+`data/minevates_claimed_structures.dat` foi separada para o PR/patch seguinte `0071`, branch
+`feat/persistencia-mapas`). Tanto a consulta ao cabeçalho da região quanto o lock de região
+(`read()`) acontecem exclusivamente dentro da fila em segundo plano fora do tick (nunca na thread
+do tick; `/locate` passa `skip_existing_chunks = false`). Nos baús de tesouro enterrado
+(`shipwreck_map`, `underwater_ruin_big`, `underwater_ruin_small`), o próprio jogo original 26.3 usa
 `skip_existing_chunks: false`; o `true` vale para mapas de acampamentos abandonados
 (`abandoned_camp_*`) e cartógrafos.
+
+Resolução assíncrona fora do tick: a busca da estrutura (`find_nearest_map_structure_with_deadline`)
+e a prévia de bioma (`render_biome_preview_from_generator`) saíram da thread do tick e rodam numa
+fila limitada em segundo plano (`1` worker por vez, limite de `64` tarefas pendentes, prazo de
+`2 s` por mapa), tirando a espera do tick ao abrir baús, barris, funis, comparadores e ao trocar
+com cartógrafo (issue `#95`). Mapas pendentes ficam marcados com `pending: true` até terminar (não
+são enviados pelo `Player::tick_maps` nem clonados na mesa de cartografia
+enquanto pendentes). Se o prazo estourar, a busca/prévia aborta e o mapa é finalizado sem travar o
+servidor. `tests/bots/mapas-exploracao.sh` agora ativa `/perfil lento 100`, mede o `/perfil`
+durante a abertura dos baús de naufrágio e acampamento abandonado (para registrar a medição no PR
+num ambiente Mac/Linux release) e confere também o mapa `abandoned_camp_map` (zoom 2,
+`skip_existing_chunks: true`).
 
 Limitação conhecida: mapas em molduras e componente `MapDecorations` no item ficam para depois.
 
@@ -396,7 +403,7 @@ do `/perfil` (`TOTAL do tick` 7,51 ms, MSPT 7,6 ms; `jogadores(1)` no pior tick:
 sem mapa: 7,85 ms / 37,8 µs no pior tick). Na primeira varredura, o `mcbot` confirmou exatamente
 1.024 pixels/tick (`128×128 / 16`) ao longo de 16 ticks.
 
-Testes: `tests/bots/mapas-exploracao.sh` (6 ok, 0 falhas: inclui reconexão e reinício do servidor
-validando `world/data/map_*.dat`, pixels e ícones via `mcbot`) e testes de unidade em `pumpkin-util`
-(2 ok), `pumpkin-world` (`structure_finder`: 2 ok; `file_manager`: 3 ok) e `pumpkin-core`
-(`world::map`: 8 ok; `world::loot`: 33 ok).
+Testes: `tests/bots/mapas-exploracao.sh` (inclui reconexão validando pixels e ícones via `mcbot`,
+sem reinício do servidor — o teste de reinício e disco fica no `0071`) e testes de unidade em
+`pumpkin-util` (2 ok), `pumpkin-world` (`structure_finder`: 2 ok; `file_manager`: 3 ok) e
+`pumpkin-core` (`world::map`: 11 ok; `world::loot`: 33 ok).
