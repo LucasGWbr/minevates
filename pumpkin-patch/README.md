@@ -305,6 +305,74 @@ Pumpkin sem o patch recebe `None` e faz como antes. Os plugins nativos leem `eve
 API v0.1 (a dos nossos plugins) responde; a v0.2 compila com o campo novo mas não responde.
 Teste: `tests/bots/explosao-mundo.sh`.
 
+0075 (issue #95) os dados dos plugins ficam em memória e uma thread do servidor os copia para o
+disco. Na partida, `plugins/data/<plugin>` é copiada para `/tmp/minevates-dados/<plugin>` (o
+`/tmp` do container é `tmpfs`, 100 MB no painel) e o plugin passa a ler e gravar lá. A cada 1 s e
+ao desligar, a thread `espelho` copia para o disco o que mudou na memória (arquivo temporário e
+depois renomeia) e para a memória o que mudou só no disco (o editor do painel continua valendo),
+a não ser que o plugin grave o arquivo durante a cópia; mudou dos dois lados, vale a memória;
+apagar segue para o outro lado. Mesmo assim, editar pelo painel um arquivo que o plugin também
+grava (saldos, claims, contas) pode perder uma das duas mudanças: edite esses com o servidor
+desligado. Um plugin que confirma algo só depois de gravar (o `withdraw` do Basics, #74) passa a
+confirmar com a gravação em memória: se o processo for morto antes da cópia, a confirmação vale e
+a gravação some. Uma pasta acima de 16 MB
+(o blocklog) fica no disco, assim como as que passarem de 48 MB no total; esse plugin ganha uma
+segunda pasta, `fila`, em memória: grava ali arquivos `.lote` com o que acrescentar e a thread os
+acrescenta aos arquivos do disco, em ordem. Só a thread espera o disco, sem segurar a trava dos
+plugins. Desliga sem `tmpfs` em `/tmp`, fora do Linux ou com um arquivo `dados-no-disco` na pasta
+do servidor. Se o processo for morto à força, perde as gravações dos plugins do último segundo,
+ou todas desde o começo de uma travada do disco, se ela ainda durar; desligar normalmente espera
+a cópia final (que sai no console: `[espelho] copia final para o disco: 0 falha(s)`). O log avisa
+quando os dados passam de 30 s sem chegar ao disco (disco parado ou a thread morreu: outra thread
+vigia) e quando voltam, e quando a memória passa da metade. No laboratório, com o disco de logs, dados e mundo congelado 15 s
+(`dmsetup suspend`) e bots jogando: antes, o blocklog segurou a trava o congelamento inteiro, o
+chat parou 13 a 15 s e quem tentou entrar só entrou com o disco de volta; com o 0075, o chat
+parou no máximo 3 s, quem chegou entrou e se registrou durante o congelamento e nenhum plugin
+segurou a trava por mais que o tempo de calcular a senha do registro (cerca de 250 ms). O
+mesmo com o blocklog acima de 16 MB, gravando pela fila. Testes de unidade em `espelho.rs`
+(cópia nos dois sentidos, fila em ordem, caminho para fora da pasta recusado).
+
+0074 (issue #95) a vigia registra na partida a memória, a troca e os sistemas de arquivos da
+máquina: `[vigia] maquina:` (MemTotal, MemAvailable, SwapTotal, SwapFree, limite de memória
+travada) e `[vigia] discos:` (o sistema de arquivos da pasta do servidor e cada `tmpfs` com o
+tamanho). Em 20/12 às 20:00 medimos a causa das travadas de hora cheia: o backup dos servidores
+físicos da hospedagem, a cada 4 horas, deixa a gravação em disco entre 5 e 15 s por operação
+durante uns 2 minutos e meio (o normal é 0,18 s); nesse intervalo o Basics ficou 42 s dentro de
+uma gravação de arquivo, segurando a trava que todos os plugins dividem. Com o 0058, o 0070 e o
+0073 o tick não congelou e ninguém foi expulso, mas claims e regions tiveram eventos cancelados.
+Para os dados dos plugins poderem ficar em memória é preciso saber se o container tem `tmpfs` e
+de que tamanho, o que não dá para ver de fora: estas duas linhas dizem. Teste de unidade em
+`vigia.rs`.
+
+0070 a 0073 (issue #95, depois do primeiro dia com o 0058 no painel, 20/12: 3 travadas contra 21
+na véspera, mas 9 jogadores expulsos ao entrar). 0070 o `PlayerLoginEvent` fica fora do prazo de
+200 ms do 0058: ele é disparado da tarefa da conexão, não do tick, então o prazo não protegia
+nada ali; com o Basics segurando a trava dos plugins por até 26 s, o Login passava do prazo, o
+evento era cancelado (`login` está em `cancel_on_deadline`) e cancelar o login expulsa quem está
+entrando. Agora o login espera os plugins, como antes do prazo existir. 0071 o aviso de prazo
+estourado diz qual chamada do plugin segura a trava (`basics em PlayerJoinEvent`,
+`basics em comando /home`, `basics em tarefa agendada`; do comando só o nome, nunca os
+argumentos): só o nome do plugin não dizia o que ele fazia por 26 s. 0072 a vigia (0055) diz o
+que faltou à máquina: na linha da travada entram a pressão (PSI do Linux) de CPU, disco e
+memória dos últimos 10 s e o contador do limite de CPU do container; quando a thread parada não
+responde ao sinal (em 20/12 a thread dos pacotes ficou 16 e 18 s assim, sem pilha), entram o
+estado dela no kernel (`D` = esperando disco ou memória), quantas páginas ela teve de buscar no
+disco, a espera de disco acumulada, a syscall e a função do kernel onde dorme, e as outras
+threads são registradas do mesmo jeito. A linha também diz quanto da memória do servidor a
+máquina mandou para a troca (`VmSwap`). Uma thread só deixa de rodar o tratador de sinal enquanto
+o kernel a segura, então isso separa "a máquina da hospedagem engasgou" de "o servidor travou
+sozinho". 0073 o log (console e `latest.log`) é escrito por uma thread própria, `log`: antes cada
+linha era gravada, com flush, pela thread que logava, e as três travadas longas de 20/12 começam
+no segundo em que a thread dos pacotes gravou um aviso. Não é prova (o aviso é a primeira linha
+de cada engasgo, e congelar o disco do log por 15 s em laboratório não segurou quem escrevia),
+mas o tick não tem por que tocar no disco para logar; se a travada continuar, não é o log. A fila
+guarda 16384 linhas, descarta e conta o que passar disso, e é esvaziada na saída (até 3 s).
+Em laboratório (binário Linux no podman, disco congelado com `dmsetup suspend`): disco parado
+15 s sob log, dados dos plugins e mundo não trava o tick; com a memória do servidor empurrada
+para a troca, o tick trava na fase "pacotes" e um plugin segura a trava por segundos, que é a
+assinatura vista no painel. Testes de unidade em `prazo.rs`, `vigia.rs` e `logging.rs`;
+`tests/bots/vigia.sh`.
+
 0069 shulker box não entra em outra shulker box pela tela (issue #128). A tela da shulker usava a
 tela genérica de baú, cujos slots aceitam qualquer item; só o funil e o dropper consultavam o
 `is_valid_slot_for` da shulker. Agora ela tem a própria tela (`create_shulker_box`, tipo de janela
@@ -323,7 +391,7 @@ antigo nos três caminhos da tela; o funil já recusava).
   desfaz a troca). As formas do teste vêm de um servidor oficial 26.4 com os mesmos trilhos
   postos na mesma ordem. Teste: `tests/bots/trilhos-curva.sh` (o `mcbot` ganhou o passo `look`).
 
-0067 (issue #95, ainda não está no painel) o servidor usa o mimalloc no lugar do malloc do glibc.
+0067 (issue #95, no painel desde 20/12) o servidor usa o mimalloc no lugar do malloc do glibc.
 No painel (container de 8 GB) o processo sobe de uns 3 GB para uns 7 GB em 2 dias; a suspeita é o
 malloc do glibc segurando memória já liberada, espalhada pelas arenas das ~47 threads, sem
 devolver ao sistema. O mimalloc devolve as páginas livres ao sistema e não cria uma arena por
@@ -351,7 +419,7 @@ mostra (crescer por 2 dias) só se confirma lá. Se o mimalloc segurar mais mem�
 o arquivo `malloc-system` volta ao glibc já com as arenas limitadas. Teste de fumaça (`tests/bots/fumaca.sh`, os 12 plugins) passa
 com os dois alocadores no Mac.
 
-0075 (issue #4, ainda não está no painel) os mapas de exploração e de tesouro que saem em baús
+0076 (issue #4, ainda não está no painel) os mapas de exploração e de tesouro que saem em baús
 (naufrágios, ruínas oceânicas e acampamentos abandonados) e os 16 itens `*_map` (incluindo os
 vendidos por cartógrafos) agora funcionam. Os mapas geram
 `map_id`, prévia de água e costa, marcador da estrutura e nome traduzido, e exibem o mapa ao
@@ -372,7 +440,7 @@ do jogo oficial 26.3.
 cabeçalho da região (`Level::is_chunk_generated_sync`: 4 bytes no Anvil e 8 bytes no Pump, sem
 decodificar o chunk) e também ignora estruturas já marcadas por mapas anteriores, mantidas **em
 memória durante a sessão** (`claimed_structures`; a persistência em disco em `data/map_*.dat` e
-`data/minevates_claimed_structures.dat` foi separada para o PR/patch seguinte `0076`, branch
+`data/minevates_claimed_structures.dat` foi separada para o PR/patch seguinte `0077`, branch
 `feat/persistencia-mapas`). Tanto a consulta ao cabeçalho da região quanto o lock de região
 (`read()`) acontecem exclusivamente dentro da fila em segundo plano fora do tick (nunca na thread
 do tick; `/locate` passa `skip_existing_chunks = false`). Nos baús de tesouro enterrado
@@ -392,7 +460,7 @@ durante a abertura dos baús de naufrágio e acampamento abandonado (para regist
 num ambiente Mac/Linux release) e confere também o mapa `abandoned_camp_map` (zoom 2,
 `skip_existing_chunks: true`).
 
-Limitação conhecida: neste patch (0075), os dados de mapa (`MapData`, pixels e marcadores) e a lista `claimed_structures` ficam apenas em memória — ao reiniciar o servidor, os mapas voltam em branco (sem a prévia nem o marcador da estrutura) e as estruturas já apontadas deixam de ser lembradas até a entrada do PR de persistência em disco (`0076`, branch `feat/persistencia-mapas`). Mapas em molduras e o componente `MapDecorations` no item também ficam para depois.
+Limitação conhecida: neste patch (0076), os dados de mapa (`MapData`, pixels e marcadores) e a lista `claimed_structures` ficam apenas em memória — ao reiniciar o servidor, os mapas voltam em branco (sem a prévia nem o marcador da estrutura) e as estruturas já apontadas deixam de ser lembradas até a entrada do PR de persistência em disco (`0077`, branch `feat/persistencia-mapas`). Mapas em molduras e o componente `MapDecorations` no item também ficam para depois.
 
 Medição (`/perfil`, binário Linux release no container `minevates-dev`, mesmo mundo com 441 chunks
 carregados, 1 bot parado em `0.5 120 0.5` segurando mapa de escala 0 com 16.384 pixels preenchidos,
@@ -404,7 +472,7 @@ sem mapa: 7,85 ms / 37,8 µs no pior tick). Na primeira varredura, o `mcbot` con
 1.024 pixels/tick (`128×128 / 16`) ao longo de 16 ticks.
 
 Testes: `tests/bots/mapas-exploracao.sh` (inclui reconexão validando pixels e ícones via `mcbot`,
-sem reinício do servidor — o teste de reinício e disco fica no `0076`) e testes de unidade em
+sem reinício do servidor — o teste de reinício e disco fica no `0077`) e testes de unidade em
 `pumpkin-util` (2 ok), `pumpkin-world` (`structure_finder`: 3 ok; `file_manager`: 3 ok) e
 `pumpkin-core` (`world::map`: 12 ok; `world::loot`: 33 ok). Em `structure_finder.rs`, o patch
 também aplica o `locate_offset` do jogo oficial (`[9, 0, 9]` de
