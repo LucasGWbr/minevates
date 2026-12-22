@@ -332,6 +332,29 @@ segurou a trava por mais que o tempo de calcular a senha do registro (cerca de 2
 mesmo com o blocklog acima de 16 MB, gravando pela fila. Testes de unidade em `espelho.rs`
 (cópia nos dois sentidos, fila em ordem, caminho para fora da pasta recusado).
 
+0078 (issue #95) os arquivos de POI (portais, camas e postos de trabalho dos aldeões) são gravados
+por uma thread própria, `poi-escrita`, e não mais pelo tick. O 0012 gravava esses arquivos no tick
+a cada salvamento automático; quando o disco do host para (o backup da hospedagem, de 4 em 4
+horas), o tick parava junto: 9,5 s em 21/12 às 20:01 e 5,6 s em 22/12 às 00:01, os dois no
+segundo do salvamento automático. Agora o tick só monta os arquivos em memória e os entrega à
+thread, que grava um de cada vez, na ordem, por arquivo temporário e troca de nome (um servidor
+morto no meio deixa o arquivo antigo inteiro). Uma gravação que falha é mandada de novo no
+salvamento seguinte. Desligar e `/save-all` esperam a thread terminar. O log avisa quando um
+arquivo leva 1 s ou mais: `[poi] writing ... took N ms`. O 0077 está reservado para o PR #122.
+Testes de unidade em `poi/mod.rs` (a gravação em segundo plano chega ao disco; a que falha é
+refeita) e `tests/bots/poi-salvamento.sh`: o portal aceso continua conhecido depois de um
+`kill -9`; e, com o arquivo da região e o temporário trocados por FIFOs sem leitor (um disco que
+não responde), o tempo do jogo continua andando no salvamento automático enquanto a gravação fica
+presa (o teste lê os FIFOs no fim para provar que ela estava presa); sem o 0078, o tick para.
+
+0076 (issue #116) o TAB mostra todos os jogadores do servidor, em qualquer mundo, como no jogo
+oficial. Ao trocar de mundo (portal, `/tp` para outra dimensão, renascer em outra dimensão), o
+Pumpkin tirava o jogador do TAB de quem ficou no mundo de origem, e quem entrava no servidor só
+recebia no TAB os jogadores do mesmo mundo. Agora o jogador só sai do TAB ao sair do servidor, para
+os jogadores de todos os mundos; quem entra recebe e é recebido por todos; e as mudanças no TAB
+(modo de jogo, ping, nome, ordem, visível ou não) chegam a todos os mundos. Teste:
+`tests/bots/tab-dimensoes.sh`.
+
 0074 (issue #95) a vigia registra na partida a memória, a troca e os sistemas de arquivos da
 máquina: `[vigia] maquina:` (MemTotal, MemAvailable, SwapTotal, SwapFree, limite de memória
 travada) e `[vigia] discos:` (o sistema de arquivos da pasta do servidor e cada `tmpfs` com o
@@ -419,7 +442,7 @@ mostra (crescer por 2 dias) só se confirma lá. Se o mimalloc segurar mais mem�
 o arquivo `malloc-system` volta ao glibc já com as arenas limitadas. Teste de fumaça (`tests/bots/fumaca.sh`, os 12 plugins) passa
 com os dois alocadores no Mac.
 
-0076 (issue #4, ainda não está no painel) os mapas de exploração e de tesouro que saem em baús
+0077 (issue #4, ainda não está no painel) os mapas de exploração e de tesouro que saem em baús
 (naufrágios, ruínas oceânicas e acampamentos abandonados) e os 16 itens `*_map` (incluindo os
 vendidos por cartógrafos) agora funcionam. Os mapas geram
 `map_id`, prévia de água e costa, marcador da estrutura e nome traduzido, e exibem o mapa ao
@@ -440,7 +463,7 @@ do jogo oficial 26.3.
 cabeçalho da região (`Level::is_chunk_generated_sync`: 4 bytes no Anvil e 8 bytes no Pump, sem
 decodificar o chunk) e também ignora estruturas já marcadas por mapas anteriores, mantidas **em
 memória durante a sessão** (`claimed_structures`; a persistência em disco em `data/map_*.dat` e
-`data/minevates_claimed_structures.dat` foi separada para o PR/patch seguinte `0077`, branch
+`data/minevates_claimed_structures.dat` foi separada para o PR seguinte (branch
 `feat/persistencia-mapas`). Tanto a consulta ao cabeçalho da região quanto o lock de região
 (`read()`) acontecem exclusivamente dentro da fila em segundo plano fora do tick (nunca na thread
 do tick; `/locate` passa `skip_existing_chunks = false`). Nos baús de tesouro enterrado
@@ -460,7 +483,7 @@ durante a abertura dos baús de naufrágio e acampamento abandonado (para regist
 num ambiente Mac/Linux release) e confere também o mapa `abandoned_camp_map` (zoom 2,
 `skip_existing_chunks: true`).
 
-Limitação conhecida: neste patch (0076), os dados de mapa (`MapData`, pixels e marcadores) e a lista `claimed_structures` ficam apenas em memória — ao reiniciar o servidor, os mapas voltam em branco (sem a prévia nem o marcador da estrutura) e as estruturas já apontadas deixam de ser lembradas até a entrada do PR de persistência em disco (`0077`, branch `feat/persistencia-mapas`). Mapas em molduras e o componente `MapDecorations` no item também ficam para depois.
+Limitação conhecida: neste patch (0077), os dados de mapa (`MapData`, pixels e marcadores) e a lista `claimed_structures` ficam apenas em memória — ao reiniciar o servidor, os mapas voltam em branco (sem a prévia nem o marcador da estrutura) e as estruturas já apontadas deixam de ser lembradas até a entrada do PR de persistência em disco (branch `feat/persistencia-mapas`). Mapas em molduras e o componente `MapDecorations` no item também ficam para depois.
 
 Medição (`/perfil`, binário Linux release no container `minevates-dev`, mesmo mundo com 441 chunks
 carregados, 1 bot parado em `0.5 120 0.5` segurando mapa de escala 0 com 16.384 pixels preenchidos,
@@ -472,7 +495,7 @@ sem mapa: 7,85 ms / 37,8 µs no pior tick). Na primeira varredura, o `mcbot` con
 1.024 pixels/tick (`128×128 / 16`) ao longo de 16 ticks.
 
 Testes: `tests/bots/mapas-exploracao.sh` (inclui reconexão validando pixels e ícones via `mcbot`,
-sem reinício do servidor — o teste de reinício e disco fica no `0077`) e testes de unidade em
+sem reinício do servidor — o teste de reinício e disco fica na branch `feat/persistencia-mapas`) e testes de unidade em
 `pumpkin-util` (2 ok), `pumpkin-world` (`structure_finder`: 3 ok; `file_manager`: 3 ok) e
 `pumpkin-core` (`world::map`: 12 ok; `world::loot`: 33 ok). Em `structure_finder.rs`, o patch
 também aplica o `locate_offset` do jogo oficial (`[9, 0, 9]` de

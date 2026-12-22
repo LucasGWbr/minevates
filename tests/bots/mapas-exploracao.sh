@@ -1,5 +1,5 @@
 #!/bin/bash
-# Mapas de exploracao e tesouro (patch 0076): baus geram map_id/item_name e segurar *_map envia CMapItemData.
+# Mapas de exploracao e tesouro (patch 0077): baus geram map_id/item_name e segurar *_map envia CMapItemData.
 source "$(dirname "$0")/lib.sh"
 servidor
 bot Olho "wait 120; quit"
