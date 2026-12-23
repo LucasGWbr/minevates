@@ -759,15 +759,19 @@ fn main() {
                     let mut parsed_icons = true;
                     let mut icon_coords = Vec::new();
                     for _ in 0..icons.max(0) {
-                        let (Some(kind), Some(pos_rot), Some(has_name)) = (r.varint(), r.take(3), r.take(1)) else {
+                        let Some(kind) = r.varint() else {
                             parsed_icons = false;
                             break;
                         };
-                        if has_name[0] != 0 {
+                        let Some(bytes) = r.take(4) else {
+                            parsed_icons = false;
+                            break;
+                        };
+                        if bytes[3] != 0 {
                             parsed_icons = false;
                             break;
                         }
-                        icon_coords.push(format!("{kind}:{},{}", pos_rot[0] as i8, pos_rot[1] as i8));
+                        icon_coords.push(format!("{kind}:{},{}", bytes[0] as i8, bytes[1] as i8));
                     }
                     if !parsed_icons {
                         println!("MAP {map} icons={icons} (patch not read)");
