@@ -1,5 +1,5 @@
 #!/bin/bash
-# Mapas de exploracao e tesouro (patch 0075): baus geram map_id/item_name e segurar *_map envia CMapItemData.
+# Mapas de exploracao e tesouro (patch 0077): baus geram map_id/item_name e segurar *_map envia CMapItemData.
 source "$(dirname "$0")/lib.sh"
 servidor
 bot Olho "wait 120; quit"
@@ -115,7 +115,7 @@ if [ -n "$SLOT" ]; then
 
   if [ -n "$TX" ] && [ -n "$TZ" ]; then
     rm -f "$W/Mao.log"
-    bot Mao "wait 3; slot 8; wait 8; quit"
+    bot Mao "wait 3; slot 8; wait 12; quit"
     MAO_PID=$!
     c "gamemode creative Mao"
     c "tp Mao $TX 120 $TZ"
@@ -124,7 +124,6 @@ if [ -n "$SLOT" ]; then
       kill -0 "$MAO_PID" 2>/dev/null || break
       sleep 1
     done
-    wait "$MAO_PID" 2>/dev/null || true
 
     N_BEFORE=$(wc -l < "$W/server.log")
     for Y in $(seq 35 85); do
@@ -132,6 +131,8 @@ if [ -n "$SLOT" ]; then
     done
     sleep 2
     confere "bau de tesouro nasce exatamente na coluna localizada ($TX, y, $TZ)" bash -c 'tail -n +$(( $1 + 1 )) "$2" | grep -q "Test passed"' _ "$N_BEFORE" "$W/server.log"
+
+    wait "$MAO_PID" 2>/dev/null || true
 
     confere "X vermelho do mapa coincide com o jogador sobre o bau (|dx|,|dz|<=1)" bash -c '
       line=$(grep -E "^MAP [0-9]+ icons=2 .*list=\[" "$1" | tail -n 1)

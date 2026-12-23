@@ -1,4 +1,4 @@
-From 92d6e164e3debe7f067880c8032ef6ae0d5ff70e Mon Sep 17 00:00:00 2001
+From c0512d579aa2ab0019215a3a21c8392b002dc5f5 Mon Sep 17 00:00:00 2001
 From: Lucas Gustavo Weber <lucao8976@gmail.com>
 Date: Sat, 19 Dec 2026 17:37:18 -0300
 Subject: [PATCH] minevates: exploration and treasure maps from chests work
@@ -12,27 +12,27 @@ Resolve explorer maps asynchronously off the tick thread through a bounded backg
 
 Apply vanilla `StructurePlacement.getLocatePos` `locate_offset` (`[9, 0, 9]` from `structure_set/buried_treasures.json`) for `buried_treasure` via `structure_locate_offset`, so the red X on buried treasure maps and `/locate` point directly to the chest at chunk-local `(+9, +9)` instead of the chunk corner `(0, 0)`.
 ---
- ...umpkin-core/src/command/commands/locate.rs |  118 +-
- ...in-core/src/entity/passive/villager/mod.rs |  112 +-
+ .../src/command/commands/locate.rs            |  118 +-
+ .../src/entity/passive/villager/mod.rs        |  112 +-
  crates/pumpkin-core/src/entity/player.rs      |   62 +-
  crates/pumpkin-core/src/server/mod.rs         |    1 +
- .../pumpkin-core/src/world/loot/generation.rs |  112 ++-
+ .../pumpkin-core/src/world/loot/generation.rs |  112 +-
  crates/pumpkin-core/src/world/loot/tests.rs   |   62 +
- crates/pumpkin-core/src/world/map.rs          | 1397 ++++++++++++++++++++-
- ...s/pumpkin-data/src/generated/loot_table.rs |  498 +++++++-
+ crates/pumpkin-core/src/world/map.rs          | 1397 ++++++++++++++++-
+ .../pumpkin-data/src/generated/loot_table.rs  |  498 +++++-
  crates/pumpkin-util/src/loot_table.rs         |   33 +
  crates/pumpkin-util/src/loot_table/parser.rs  |  371 ++++-
- ...es/pumpkin-world/src/chunk/format/anvil.rs |   22 +
+ .../pumpkin-world/src/chunk/format/anvil.rs   |   22 +
  crates/pumpkin-world/src/chunk/format/pump.rs |   27 +
- ...pumpkin-world/src/chunk/io/file_manager.rs |   55 +
+ .../src/chunk/io/file_manager.rs              |   55 +
  crates/pumpkin-world/src/chunk/io/mod.rs      |    6 +
- ...c/generation/generator/structure_finder.rs |  231 +++-
+ .../generation/generator/structure_finder.rs  |  231 ++-
  crates/pumpkin-world/src/level.rs             |   11 +
- tools/pumpkin-codegen/src/loot_table.rs       |   50 +-
- 17 files changed, 2841 insertions(+), 327 deletions(-)
+ tools/pumpkin-codegen/src/loot_table.rs       |   49 +-
+ 17 files changed, 2841 insertions(+), 326 deletions(-)
 
 diff --git a/crates/pumpkin-core/src/command/commands/locate.rs b/crates/pumpkin-core/src/command/commands/locate.rs
-index 609c3aca5..f8134af33 100644
+index 609c3aca5..c90fcef8a 100644
 --- a/crates/pumpkin-core/src/command/commands/locate.rs
 +++ b/crates/pumpkin-core/src/command/commands/locate.rs
 @@ -1,7 +1,7 @@
@@ -381,7 +381,7 @@ index a850a4b62..5471421a2 100644
      }
  
 diff --git a/crates/pumpkin-core/src/entity/player.rs b/crates/pumpkin-core/src/entity/player.rs
-index 011af12c7..ec9ea4307 100644
+index f38c115fc..4cf841421 100644
 --- a/crates/pumpkin-core/src/entity/player.rs
 +++ b/crates/pumpkin-core/src/entity/player.rs
 @@ -599,6 +599,17 @@ pub enum SpamType {
@@ -420,7 +420,7 @@ index 011af12c7..ec9ea4307 100644
              chunk_sender: Mutex::new(crate::net::ChunkSender::new()),
              chunk_listener: Mutex::new(world.level.chunk_listener.add_global_chunk_listener()),
              held_chunk_tickets: Mutex::new(None),
-@@ -6871,14 +6886,18 @@ impl Player {
+@@ -6872,26 +6887,55 @@ impl Player {
  
      pub fn tick_maps(&self, server: &Server) {
          use pumpkin_data::data_component_impl::MapIdImpl;
@@ -441,7 +441,7 @@ index 011af12c7..ec9ea4307 100644
                  && let Some(map_id_comp) = stack.get_data_component::<MapIdImpl>()
              {
                  let map_id = map_id_comp.id;
-@@ -6886,11 +6905,36 @@ impl Player {
+                 if let Some(map_data_arc) = server.map_manager.get_map(map_id)
                      && let Ok(mut map_data) = map_data_arc.try_lock()
                  {
 +                    // MINEVATES PATCH: explorer maps resolve structure search and biome preview off-tick;
@@ -480,7 +480,7 @@ index 011af12c7..ec9ea4307 100644
                          let scale = 1 << map_data.scale;
                          let pos = self.position();
                          let dx = pos.x - map_data.center_x as f64;
-@@ -6934,7 +6978,7 @@ impl Player {
+@@ -6935,7 +6979,7 @@ impl Player {
                              }
                          }));
  
@@ -489,7 +489,7 @@ index 011af12c7..ec9ea4307 100644
                              columns: 128,
                              rows: 128,
                              x: 0,
-@@ -6950,6 +6994,14 @@ impl Player {
+@@ -6951,6 +6995,14 @@ impl Player {
                              icons: Some(&icons),
                              data,
                          });
@@ -505,7 +505,7 @@ index 011af12c7..ec9ea4307 100644
                      }
                  }
 diff --git a/crates/pumpkin-core/src/server/mod.rs b/crates/pumpkin-core/src/server/mod.rs
-index 873bff61c..c488c41af 100644
+index 873bff61c..fd99a3d58 100644
 --- a/crates/pumpkin-core/src/server/mod.rs
 +++ b/crates/pumpkin-core/src/server/mod.rs
 @@ -1112,6 +1112,7 @@ impl Server {
@@ -723,7 +723,7 @@ index 9d656d349..7a1ba65a6 100644
 +    );
 +}
 diff --git a/crates/pumpkin-core/src/world/map.rs b/crates/pumpkin-core/src/world/map.rs
-index f755c178f..0a9f740be 100644
+index f755c178f..b67f9e265 100644
 --- a/crates/pumpkin-core/src/world/map.rs
 +++ b/crates/pumpkin-core/src/world/map.rs
 @@ -1,11 +1,207 @@
@@ -783,7 +783,7 @@ index f755c178f..0a9f740be 100644
 +    chunk_x: i32,
 +    chunk_z: i32,
 +}
- 
++
 +type ExplorerMapTask = Box<dyn FnOnce() + Send + 'static>;
 +
 +struct ExplorerQueueState {
@@ -927,7 +927,7 @@ index f755c178f..0a9f740be 100644
 +        }
 +    }
 +}
-+
+ 
  pub struct MapManager {
      pub maps: DashMap<i32, Arc<Mutex<MapData>>>,
 +    claimed_structures: DashSet<ClaimedStructure>,
@@ -946,11 +946,7 @@ index f755c178f..0a9f740be 100644
          }
      }
  
-@@ -36,22 +235,131 @@ impl MapManager {
-         z: i32,
-         scale: i8,
-     ) -> Arc<Mutex<MapData>> {
-         let map = Arc::new(Mutex::new(MapData::new(dimension, x, z, scale)));
+@@ -40,18 +239,127 @@ impl MapManager {
          self.maps.insert(id, map.clone());
          map
      }
@@ -1146,10 +1142,11 @@ index f755c178f..0a9f740be 100644
                  self.colors[idx] = color;
 +                self.color_version = self.color_version.wrapping_add(1);
                  self.dirty = true;
-+            }
-+        }
-+    }
-+
+             }
+         }
+     }
+ 
+-    pub fn update(&mut self, player: &Player) {
 +    /// MINEVATES PATCH: adds a map decoration using vanilla's `MapItemSavedData.addDecoration` coordinate
 +    /// clamping and rotation rules.
 +    pub fn add_decoration(
@@ -1247,7 +1244,7 @@ index f755c178f..0a9f740be 100644
 +                        is_biome_watery[row_start + col as usize] = prev_watery;
 +                    }
 +                }
-             }
++            }
 +            WorldGenerator::Flat(flat) => {
 +                let name = flat.biome.strip_prefix("minecraft:").unwrap_or(&flat.biome);
 +                let biome = Biome::from_name(name).unwrap_or(&Biome::PLAINS);
@@ -1256,11 +1253,10 @@ index f755c178f..0a9f740be 100644
 +                }
 +            }
 +            WorldGenerator::Custom(_) => return None,
-         }
++        }
 +        Some(is_biome_watery)
-     }
- 
--    pub fn update(&mut self, player: &Player) {
++    }
++
 +    fn paint_biome_preview(&mut self, is_biome_watery: &[bool]) {
 +        for mx in 1..(MAP_SIZE - 1) {
 +            for mz in 1..(MAP_SIZE - 1) {
@@ -1345,12 +1341,7 @@ index f755c178f..0a9f740be 100644
 +        let player_img_z =
 +            ((player_pos.z - f64::from(center_z)).floor() as i32) / scale + HALF_MAP_SIZE;
 +        let radius = map_update_radius(scale, world.dimension.has_ceiling);
- 
--        for img_x in range_x {
--            let mut prev_y = -1;
--            for img_z in range_z.clone() {
--                let world_x = (img_x as i32 - 64) * scale + center_x;
--                let world_z = (img_z as i32 - 64) * scale + center_z;
++
 +        let min_x = (player_img_x - radius + 1).max(0);
 +        let max_x = (player_img_x + radius).min(MAP_SIZE);
 +        let min_z = (player_img_z - radius).max(0);
@@ -1371,7 +1362,12 @@ index f755c178f..0a9f740be 100644
 +                    prev_y = None;
 +                    continue;
 +                }
-+
+ 
+-        for img_x in range_x {
+-            let mut prev_y = -1;
+-            for img_z in range_z.clone() {
+-                let world_x = (img_x as i32 - 64) * scale + center_x;
+-                let world_z = (img_z as i32 - 64) * scale + center_z;
 +                let world_x = (center_x / scale + img_x - HALF_MAP_SIZE) * scale;
 +                let world_z = (center_z / scale + img_z - HALF_MAP_SIZE) * scale;
 +                if !world
@@ -1834,7 +1830,10 @@ index f755c178f..0a9f740be 100644
  /// Resolves `minecraft:map_post_processing` (`MapItem.onCraftedPostProcess`) on a crafted map stack.
  pub fn resolve_map_post_processing(
      stack: &mut pumpkin_data::item_stack::ItemStack,
-@@ -167,13 +1103,17 @@ pub fn resolve_map_post_processing(
+@@ -164,16 +1100,20 @@ pub fn resolve_map_post_processing(
+     let Ok(orig) = orig_arc.try_lock() else {
+         return false;
+     };
 +    if orig.pending {
 +        return false;
 +    }
@@ -1854,7 +1853,7 @@ index f755c178f..0a9f740be 100644
              );
          }
          MapPostProcessing::Lock => {
-@@ -186,9 +1126,11 @@ pub fn resolve_map_post_processing(
+@@ -186,7 +1126,9 @@ pub fn resolve_map_post_processing(
              );
              if let Ok(mut new_map) = new_arc.try_lock() {
                  new_map.locked = true;
@@ -1864,8 +1863,6 @@ index f755c178f..0a9f740be 100644
                  new_map.decorations.clone_from(&orig.decorations);
                  new_map.dirty = true;
              }
-         }
-     }
 @@ -198,3 +1140,368 @@ pub fn resolve_map_post_processing(
      stack.set_data_component(MapIdImpl { id: new_id });
      true
@@ -3471,7 +3468,7 @@ index 2ae03bd7a..8a938ed0a 100644
      fn delete_chunk(&mut self, index: usize) -> std::io::Result<bool>;
  
 diff --git a/crates/pumpkin-world/src/generation/generator/structure_finder.rs b/crates/pumpkin-world/src/generation/generator/structure_finder.rs
-index b57d1e5de..32c895430 100644
+index b57d1e5de..085669007 100644
 --- a/crates/pumpkin-world/src/generation/generator/structure_finder.rs
 +++ b/crates/pumpkin-world/src/generation/generator/structure_finder.rs
 @@ -39,6 +39,29 @@ pub fn find_nearest_structure(
@@ -3522,16 +3519,16 @@ index b57d1e5de..32c895430 100644
                  ) {
                      if nearest
                          .as_ref()
-@@ -131,6 +156,51 @@ pub fn find_nearest_structure_start(
+@@ -131,9 +156,54 @@ pub fn find_nearest_structure_start(
          max_search_radius,
          generator,
          false,
 +        |_, _| false,
 +        |_, _, _| false,
 +        None,
-+    )
-+}
-+
+     )
+ }
+ 
 +/// MINEVATES PATCH: same as [`find_nearest_structure_start`], skipping chunks rejected by
 +/// `should_skip_chunk` (before structure generation), starts rejected by
 +/// `should_skip_structure` (after selecting the winning structure in the set), and aborting
@@ -3557,8 +3554,8 @@ index b57d1e5de..32c895430 100644
 +        should_skip_chunk,
 +        should_skip_structure,
 +        deadline,
-     )
- }
++    )
++}
 +
 +/// MINEVATES PATCH: vanilla `StructurePlacement.getLocatePos(ChunkPos)` adds
 +/// `locate_offset` from `worldgen/structure_set/*.json`. In vanilla 26.3, only
@@ -3573,8 +3570,11 @@ index b57d1e5de..32c895430 100644
 +        _ => (0, 0, 0),
 +    }
 +}
- 
-@@ -142,7 +212,17 @@ pub fn find_nearest_structure_start_in_sets(
++
+ /// Searches every placement at each radius before advancing to the next ring.
+ #[must_use]
+ pub fn find_nearest_structure_start_in_sets(
+@@ -142,16 +212,29 @@ pub fn find_nearest_structure_start_in_sets(
      max_search_radius: i32,
      generator: &WorldGenerator,
  ) -> Option<(BlockPos, pumpkin_data::structures::StructureKeys)> {
@@ -3593,7 +3593,9 @@ index b57d1e5de..32c895430 100644
  
  #[expect(clippy::too_many_lines)]
 +#[allow(clippy::too_many_arguments)]
-@@ -152,6 +232,9 @@ fn search_structure_starts(
+ fn search_structure_starts(
+     origin: BlockPos,
+     searches: &[(&StructureSet, &[pumpkin_data::structures::StructureKeys])],
      max_search_radius: i32,
      generator: &WorldGenerator,
      first_in_each_placement: bool,
@@ -3616,15 +3618,15 @@ index b57d1e5de..32c895430 100644
  
                      let start_at = |key| {
                          global_cache.get_or_compute_structure_start(key, chunk_x, chunk_z, || {
-@@ -261,6 +350,16 @@ fn search_structure_starts(
+@@ -261,8 +350,18 @@ fn search_structure_starts(
                      .filter(|key| target_structures.contains(key)) else {
                          continue;
                      };
+-                    // Vanilla getLocatePos: chunkPos.getMinBlockX(), 0, chunkPos.getMinBlockZ()
+-                    let position = BlockPos::new(chunk_x << 4, 0, chunk_z << 4);
 +                    if should_skip_structure(key, chunk_x, chunk_z) {
 +                        continue;
 +                    }
--                    // Vanilla getLocatePos: chunkPos.getMinBlockX(), 0, chunkPos.getMinBlockZ()
--                    let position = BlockPos::new(chunk_x << 4, 0, chunk_z << 4);
 +                    // MINEVATES PATCH: vanilla `StructurePlacement.getLocatePos(chunkPos)` adds
 +                    // `locate_offset` (`[9, 0, 9]` in `structure_set/buried_treasures.json`,
 +                    // matching `BuriedTreasureStructure` chest placement at chunk +9, +9).
@@ -3635,6 +3637,8 @@ index b57d1e5de..32c895430 100644
 +                        (chunk_z << 4) + offset_z,
 +                    );
                      let dx = f64::from(position.0.x - origin.0.x);
+                     let dz = f64::from(position.0.z - origin.0.z);
+                     let found = FoundStructure {
 @@ -293,6 +392,8 @@ fn find_nearest_concentric(
      // Kept for potential future bounds / distance validation.
      _rings: &ConcentricRingsStructurePlacement,
@@ -3644,7 +3648,9 @@ index b57d1e5de..32c895430 100644
  ) -> ConcentricSearch {
      // No block, callers run in server tasks and the tick, which shutdown waits on
      let strongholds = match global_cache.try_get_stronghold_chunks() {
-@@ -306,6 +407,13 @@ fn find_nearest_concentric(
+@@ -304,8 +405,15 @@ fn find_nearest_concentric(
+     let ox = origin.0.x as f64;
+     let oz = origin.0.z as f64;
  
 +    if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
 +        return ConcentricSearch::Done(None);
@@ -3882,5 +3888,5 @@ index fd895ec9a..81223d606 100644
                  let condition = self.condition(&function.condition);
                  let enchantment = function.enchantment.as_ref().map_or_else(|| quote! {None}, |name| quote! {Some(#name)});
 -- 
-2.56.1.windows.2
+2.43.0
 

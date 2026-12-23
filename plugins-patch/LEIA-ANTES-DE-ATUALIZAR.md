@@ -54,6 +54,9 @@ no PR #4877). Por isso o servidor continua aceitando só o Minecraft 26.3.
   se o clan não escolheu). O `chat-format` em `plugins/data/basics/config.toml`
   usa a variável `{clan}`, que vira `[TAG] ` para quem está em um clan e fica
   vazia para quem não está.
+- `basics`: categorias do `/shop` aceitam `lore` opcional e `highlight = true`, que aplica brilho
+  e painéis decorativos apenas nos espaços livres da linha; ambos desligados por padrão. A categoria
+  Mercado fica destacada no slot 31. Categorias podem executar um comando de console em vez de abrir uma página; botões de comando sem preço também são aceitos; o console pode abrir `shop <jogador>` para retornar do mercado.
 - `basics`: limite diário de venda por item no `/sell`. A seção `[limits]` do
   `plugins/data/basics/worth.toml` diz quanto cada jogador vende por dia
   (hoje: 16 lingotes de ouro). O dia vira à meia-noite de Brasília. O
@@ -135,6 +138,14 @@ no PR #4877). Por isso o servidor continua aceitando só o Minecraft 26.3.
   O `/clan c` vira `/cc` antes de rodar. Só o `[G]` vai para o Discord; o blocklog guarda os outros como `[perto]` e `[clan TAG]`.
   `livres`, da arena, libera os canais durante a guerra. (`/s` é do `/tphere`.)
   Teste: `tests/bots/canais-chat.sh`.
+- `blocklog`: com o nosso Pumpkin (patch 0075), grava pela pasta `fila`, em memória, que o
+  servidor oferece a um plugin cujos dados ficam no disco: cada gravação vira um arquivo
+  `.lote` lá, e o servidor o acrescenta aos arquivos de `plugins/data/blocklog` em cerca de 1 s.
+  Assim o disco parado (o backup da hospedagem, a cada 4 horas) não segura o blocklog nem a
+  trava que todos os plugins dividem (issue #95). Uma consulta só vê o que o servidor já
+  gravou, então o que aconteceu no último segundo (ou enquanto o disco está parado) aparece um
+  pouco depois. Sem a pasta `fila` (Pumpkin sem o 0075), grava direto no disco como antes, agora
+  sem esperar o `fsync` da tabela de nomes.
 - `basics` e `clans`: se o `basics` não consegue gravar o saldo (disco cheio, sem permissão),
   recusa o `withdraw` de outros plugins com `"error": "could not save"` e volta o saldo em
   memória, e a falha aparece no log (issue #74). `deposit` e `set` continuam valendo em memória
@@ -179,6 +190,13 @@ no PR #4877). Por isso o servidor continua aceitando só o Minecraft 26.3.
   (`discord-webhook`), só no painel: é segredo. Precisa de `fs.read.data`,
   `fs.write.data`, `http.outbound` e `network.dns` no `pumpkin.toml`. Instalado
   em 11/12/2026 com `relampago-ligado = false` (só testes).
+  Temporada de Natal e Ano Novo (`[natal]` no `config.toml`, de 23/12 a 1/1): pinheiros,
+  presentes e neve no spawn, bonecos de neve, pisca-pisca no muro, Papai Noel (um presente
+  por dia), corrida do chat de Natal, "Presente perdido", fogos e sete ondas na virada; tudo
+  sai sozinho no fim.
+  Desenho em `docs/eventos.md`. Os cliques e as quebras do baú perdido e dos presentes
+  passaram a ser tratados na hora (antes o cancelamento era ignorado e o baú abria e
+  quebrava).
   Clan pacífico (issue #103): `/clan pacifico confirmar`, só o líder, de graça;
   trava o PvP em desligado, tira o clan da guerra (a taxa volta ao caixa) e só
   pode ser desfeito `pacifico-dias` (7) depois. O `claims` pergunta ao `clans`
@@ -189,6 +207,49 @@ no PR #4877). Por isso o servidor continua aceitando só o Minecraft 26.3.
   `eventos`). O holograma fica 2 blocos acima da casa do clan, feito pelo
   `basics` quando alguém passa a até 128 blocos (pedido `holo` por IPC). Pisar na plantação
   também é bloqueado, mas precisa do Pumpkin com o patch 0054.
+  Espera para entrar em clan (issue #76): com `espera-entrar-min` acima de 0
+  (padrão 0, o servidor usa 60), quem sai com `/clan leave` só entra em outro
+  clan, ou cria um, depois desse tempo. O `/clan leave` avisa e pede
+  `/clan leave confirmar`. Quem é expulso espera só para voltar ao mesmo clan;
+  no `/clan disband`, só o líder espera. A espera fica em `clans.json`, campo
+  `saidas` (o `clans` oficial ignora o campo). A administração libera antes
+  com `/clan liberar <jogador>` (também no console).
+
+- `market` (mercado entre jogadores, issue #16; entra no servidor agora): em português, sem imposto
+  nem taxa (quem vende recebe tudo). As pilas saem pelas licenças: sem licença, 2 anúncios no ar ao
+  mesmo tempo; licenças por 30 dias acrescentam 5, 10 ou 15 vagas (total 7, 12 ou 17), vendidas na tela de licenças do mercado
+  (a mesma de novo soma 30 dias, outra troca a atual). O preço é por unidade, com faixa por item no
+  `config.toml` (`[prices]`) para ir regulando. A primeira tela lista os itens à venda com o menor
+  preço por unidade; um clique mostra os anúncios daquele item do mais barato ao mais caro.
+  A categoria Mercado abre o mercado diretamente; as telas voltam à loja e à tela anterior,
+  e a tela de licenças mostra preços e pede confirmação. Anúncios próprios aparecem em cinza e
+  não podem ser comprados e permitem confirmar o cancelamento. Compras parciais escolhem a
+  quantidade; preços por unidade aceitam até dois decimais. A venda pela interface agrupa pilhas
+  com os mesmos componentes e limita cada anúncio ao máximo de uma pilha do item. Sem oferta nem
+  faixa específica, a sugestão vem de `suggested-price` (padrão 10 pilas); os botões ajustam o
+  preço até 100 pilas por clique. Meus anúncios pede confirmação antes de cancelar, e a retirada
+  de devolvidos gera uma linha no log. A API não expõe
+  componentes padrão explicitamente removidos, que podem não ser preservados no anúncio.
+  Vendas com vendedor offline
+  geram avisos no próximo login; ao voltar para uma versão anterior, entregue os avisos pendentes
+  do campo `notices` de `market.json` antes de reiniciar com a versão antiga. Antes de reverter,
+  copie também o objeto `licenses` de `market.json`; com o servidor parado, antes de iniciar a versão
+  nova, restaure apenas esse objeto no arquivo atualizado, sem sobrescrever anúncios ou outras
+  alterações feitas no intervalo. A lista soma as unidades e mostra a quantidade de ofertas; operações
+  geram logs com id, jogadores, item, quantidade e preço para recuperação manual. Inventário,
+  saldo e anúncios não são transacionais em uma interrupção do processo.
+  `market abrir <jogador>` (botão do `/shop`) abre a tela no tick seguinte. Precisa de
+  `[plugins.overrides.market]` no `pumpkin.toml` (sem ela o Pumpkin não carrega o plugin) e do
+  `config.toml` em `plugins/data/market/`: o deploy automático só troca os `.wasm`, então os dois e
+  a categoria nova do `shop.toml` sobem à mão. Teste: `tests/bots/mercado.sh`.
+
+- `regions` e `claims`: o claims pergunta ao regions antes de criar ou aumentar um Terreno (pelo
+  `/claim`, pela pá de ouro ou ao redimensionar) e recusa se ele encosta numa região onde construir
+  é proibido para o jogador ("Isso invade uma area protegida do servidor: spawn"). O `/claim`
+  criava o Terreno direto, sem passar pelo regions, e um ficou no meio do spawn (-8..2, 5..15),
+  travando um presente de Natal e as portas e botões dali para todo mundo. O regions responde
+  `{"kind":"area","flag","world","x1","z1","x2","z2","player"}` com as regiões que recusam. Sem
+  resposta (regions não instalado), o Terreno é criado como antes. Teste: `tests/bots/terreno-spawn.sh`.
 
 - `regions` e `claims`: explosão, pistão e fogo só olham a região ou o Terreno do mundo onde
   aconteceram (issue #89). Antes os eventos não diziam o mundo e a proteção valia nas mesmas
@@ -203,16 +264,15 @@ não tem cor de tag.
 
 Arquivos nesta pasta (o nome no servidor é só `<plugin>.wasm`):
 
-- `basics-0.10.1-minevates.wasm`
-  sha256 `db2947d156adb214d11c008f54d812533781781a7c4e79e0a3b35d8b3142b057`
+- `basics-0.10.1-minevates.wasm` — SHA-256 `07d659a3940e1ea468150217bd8dcb39b1d2cacbf6b80ef55aa6b0539ef66976`
 - `blocklog-0.10.1-minevates.wasm`
-  sha256 `8ea2f5296251850404e7d407a8dcfd249ed4ae31afffbfc2a881226a5f30ba24`
+  sha256 `c440d66b8ca3e48708858e8edf218554cd8628d84cd85ac2f10977293624b793`
 - `claims-0.10.1-minevates.wasm`
-  sha256 `2bb29752aa4fc76aa2faf3e55579b2c1479463ec243ebdfc2df801ec61fababd`
+  sha256 `0c36647d36e4d135cfcc76869614dead6a1d802656b7a5c3b063f2cbc84d4667`
 - `clans-0.10.1-minevates.wasm`
-  sha256 `0edc7b1add11018a2c1b5f6ad55b621e2b236b16326d15c9d242bec61f281754`
+  sha256 `882a2745862c7af1d26d81f649355de65f9ecc7a58e54aae6a4a643738c14313`
 - `eventos-minevates.wasm`
-  sha256 `5d7d66be7e51a00c11f9458c76043e1335f0777c3794392b8af90707812a15f9`
+  sha256 `274a3c44f91482c404982641e5309f7a1716c0364272c7688bf2ff38205fa960`
 - `graves-0.10.1-minevates.wasm`
   sha256 `1687af84ad9c8c395f298f950b8a5a43beec0f82b4555584754b36364d3f9e8d`
 - `login-0.10.1-minevates.wasm`
@@ -221,8 +281,9 @@ Arquivos nesta pasta (o nome no servidor é só `<plugin>.wasm`):
   sha256 `35929bf63fe8cdecc83179a324c9d46aba07d8e0f8ec1a7d93c95aede0768f7a`
 - `perms-0.10.1-minevates.wasm`
   sha256 `11b6a021638c7c0897aca0dcbde9809c898f794d4ad8f36833e84495d8fce8ac`
+- `market-0.10.1-minevates.wasm` — SHA-256 `19806f1f56e6915d83348c6f133ef24e9b66aa89bf8d25417c1d4f0a02ac5908`
 - `regions-0.10.1-minevates.wasm`
-  sha256 `6085403fcf4c76e8f9ab16c62d6c7d8c68feff8168e6cbaa3b20ead8473fa852`
+  sha256 `baeef8120f8d9aa969565dd49adbe075689a6105f0bdac52f261cc95ea41ab99`
 - `rewards-0.10.1-minevates.wasm`
   sha256 `6711ac04b65c51a459b159360f5c0f0a95d88fa424ee842b9316475efe7712cd`
 - `skins-0.10.1-minevates.wasm`
@@ -248,9 +309,9 @@ só é ignorado pelo Pumpkin se o nome não terminar em `.wasm`.
        git apply --3way /tmp/minevates.patch
        cd plugins
        rustup target add wasm32-wasip2
-       cargo test -p clans -p basics -p graves -p oldpvp
-       cargo build --release --target wasm32-wasip2 -p basics -p clans -p graves -p oldpvp
-       # resultado: plugins/target/wasm32-wasip2/release/{basics,clans,graves,oldpvp}.wasm
+       cargo test -p clans -p basics -p graves -p oldpvp -p market
+       cargo build --release --target wasm32-wasip2 -p basics -p clans -p graves -p oldpvp -p market
+       # resultado: plugins/target/wasm32-wasip2/release/{basics,clans,graves,oldpvp,market}.wasm
 
    Depois do commit, troque `758fd35` neste texto pelo hash do novo commit
    "vendor".

@@ -749,7 +749,7 @@ diff --git a/crates/pumpkin-core/src/world/mod.rs b/crates/pumpkin-core/src/worl
 index 291104cc6..2ec1b0087 100644
 --- a/crates/pumpkin-core/src/world/mod.rs
 +++ b/crates/pumpkin-core/src/world/mod.rs
-@@ -2781,6 +2781,10 @@ impl World {
+@@ -2782,6 +2782,10 @@ impl World {
                      {
                          error!("Failed to save POI: {e}");
                      }
