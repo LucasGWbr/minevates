@@ -77,6 +77,12 @@ else
   confere "achou slot do abandoned_camp_map no bau" false
 fi
 
+# o mapa e gravado ao ser criado: um kill antes do autosave nao pode deixar o item em branco (patch 0086)
+IDS=$(echo "$SHIP $CAMP" | grep -oE 'map_id: *[0-9]+' | grep -oE '[0-9]+' | sort -u)
+confere "mapas dos baus chegam ao disco sem stop nem save-all" bash -c '
+  [ -n "$2" ] || exit 1
+  for id in $2; do [ -s "$1/world/data/map_$id.dat" ] || exit 1; done' _ "$W" "$IDS"
+
 SLOT=$(acha_slot "buried_treasure_map" "$SHIP")
 
 if [ -n "$SLOT" ]; then

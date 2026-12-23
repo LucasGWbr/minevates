@@ -522,20 +522,33 @@ tesouro enterrado e o `/locate` caiam diretamente no baú em `(+9, +9)` do chunk
 `tests/bots/mapas-exploracao.sh`.
 
 0086 (issue #4, separado do PR do 0077, ainda não está no painel) persistência em disco dos dados
-de mapa e das estruturas já marcadas. Cada mapa finalizado é salvo em
-`<mundo>/data/map_<id>.dat` no formato NBT gzip padrão do jogo oficial (mais o campo
-`minevates_decorations` para preservar marcadores de exploração e tesouro), com carregamento sob
-demanda e cache negativo para IDs inexistentes. No autosave, `MapManager::save_dirty_async` grava
-os mapas alterados fora da thread do tick; no `/save-all` e no desligamento,
-`MapManager::save_dirty` grava de forma síncrona. Ao ligar, o `map_id` inicial avança além de
-`max_saved_map_id` para evitar reutilizar IDs caso o servidor caia antes de gravar o `level.dat`.
-As estruturas já apontadas com `skip_existing_chunks: true` persistem em
-`<mundo>/data/minevates_claimed_structures.dat`. Mapas ainda em `pending` não são gravados até
-serem resolvidos.
+de mapa e das estruturas já marcadas. Cada mapa finalizado é salvo em `<mundo>/data/map_<id>.dat`,
+NBT gzip com os campos do jogo oficial (mais `minevates_decorations`, para preservar os marcadores
+de exploração e tesouro). As estruturas já apontadas com `skip_existing_chunks: true` ficam em
+`<mundo>/data/minevates_claimed_structures.dat`. Ao ligar, o `map_id` inicial avança além de
+`max_saved_map_id` para não reutilizar IDs caso o servidor caia antes de gravar o `level.dat`.
+
+Uma thread só (`mapa-disco`, como a `poi-escrita` do 0078) grava esses arquivos, então o autosave de
+cada mundo e o `/save-all` nunca usam o mesmo `.dat.tmp` ao mesmo tempo e uma cópia velha não cai
+por cima de uma nova. No autosave o tick só manda um aviso: a cópia, o gzip e a escrita são da
+thread. O `/save-all` e o desligamento esperam ela terminar. Gravação que falha fica marcada e vai
+de novo no próximo save. O mapa na mão do jogador que ainda não está em memória também é lido por
+ela (aparece alguns ticks depois); só a mesa de cartografia e a criação de mapas, ações raras que
+precisam da resposta na hora, ainda podem ler o arquivo no tick, uma vez por mapa.
+
+Se o servidor for morto (`kill`): o mapa é gravado ao ser criado (mapa vazio usado, mapa ampliado
+ou travado, mapa de baú ou de cartógrafo assim que a busca termina), sem esperar o autosave. O que
+se perde é o desenho explorado desde o último autosave, que volta ao andar com o mapa na mão, e o
+mapa de baú ou cartógrafo cuja busca ainda não tinha terminado (`pending`; até 2 s por mapa, mais a
+espera na fila), que fica em branco. Isso também vale no desligamento normal se a fila não acabar em
+2 s.
 
 Volta segura: um binário antigo ignora `data/map_*.dat` e
 `data/minevates_claimed_structures.dat`.
 
-Testes: `tests/bots/mapas-exploracao.sh` (agora incluindo reinício do servidor) e os 3 testes de
-persistência em `world::map` (`map_data_disk_round_trip_preserves_pixels_and_decorations`,
-`claimed_structures_persist_across_restart`, `pending_map_is_not_saved_until_resolved`).
+Testes: `tests/bots/mapas-exploracao.sh` (agora incluindo a gravação na criação e o reinício do
+servidor) e os 6 testes de persistência em `world::map`
+(`map_data_disk_round_trip_preserves_pixels_and_decorations`,
+`claimed_structures_persist_across_restart`, `pending_map_is_not_saved_until_resolved`,
+`failed_map_write_is_retried`, `autosaves_and_save_all_at_the_same_time_keep_the_last_change`,
+`new_map_reaches_disk_without_an_autosave_and_loads_off_the_tick`).
