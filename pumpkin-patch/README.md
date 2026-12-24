@@ -580,18 +580,22 @@ ela (aparece alguns ticks depois); só a mesa de cartografia e a criação de ma
 precisam da resposta na hora, ainda podem ler o arquivo no tick, uma vez por mapa.
 
 Se o servidor for morto (`kill`): o mapa é gravado ao ser criado (mapa vazio usado, mapa ampliado
-ou travado, mapa de baú ou de cartógrafo assim que a busca termina), sem esperar o autosave. O que
-se perde é o desenho explorado desde o último autosave, que volta ao andar com o mapa na mão, e o
-mapa de baú ou cartógrafo cuja busca ainda não tinha terminado (`pending`; até 2 s por mapa, mais a
-espera na fila), que fica em branco. Isso também vale no desligamento normal se a fila não acabar em
-2 s.
+ou travado, mapa de baú ou de cartógrafo), sem esperar o autosave. O que se perde é o desenho
+explorado desde o último autosave, que volta ao andar com o mapa na mão.
+
+O mapa de baú ou de cartógrafo é gravado já em `pending`, com o pedido de busca dentro
+(`minevates_request`: destino, origem, raio, marcador). Se o servidor parar antes de a busca
+terminar (`kill`, ou desligamento com a fila ainda cheia depois de 2 s), a busca é refeita, fora do
+tick, na primeira vez que alguém segurar o mapa. O arquivo também reserva o ID, que assim não vai
+para outro mapa.
 
 Volta segura: um binário antigo ignora `data/map_*.dat` e
 `data/minevates_claimed_structures.dat`.
 
-Testes: `tests/bots/mapas-exploracao.sh` (agora incluindo a gravação na criação e o reinício do
-servidor) e os 6 testes de persistência em `world::map`
+Testes: `tests/bots/mapas-exploracao.sh` (agora incluindo a gravação na criação, o reinício do
+servidor e a busca interrompida) e os 7 testes de persistência em `world::map`
 (`map_data_disk_round_trip_preserves_pixels_and_decorations`,
 `claimed_structures_persist_across_restart`, `pending_map_is_not_saved_until_resolved`,
 `failed_map_write_is_retried`, `autosaves_and_save_all_at_the_same_time_keep_the_last_change`,
-`new_map_reaches_disk_without_an_autosave_and_loads_off_the_tick`).
+`new_map_reaches_disk_without_an_autosave_and_loads_off_the_tick`,
+`pending_map_keeps_its_search_across_a_restart`).

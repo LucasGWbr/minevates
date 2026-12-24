@@ -159,6 +159,10 @@ if [ -n "$SLOT" ]; then
   echo stop >&3
   for _ in $(seq 30); do kill -0 "$SP" 2>/dev/null || break; sleep 1; done
   confere "servidor salva arquivo data/map_*.dat" bash -c 'compgen -G "$1/world/data/map_*.dat" > /dev/null' _ "$W"
+  # mapa 500: o servidor parou antes de a busca terminar, e o arquivo so tem o pedido (minevates_request:
+  # buried_treasure a partir de 1 120 0). Ao segurar o mapa, a busca e refeita
+  mkdir -p world/data
+  base64 -d > world/data/map_500.dat <<< "H4sIAAAAAAAC/+3cTU7DMBCG4bH6Q2mFRFU2XIMlKyQ4AAvENjLx0FpJY7CdEnoZrooDSD0Cm/fZjO1vNL7BLEUmsnqw2T5rTD50IpuvpUxdeTEyS7Vt1Szk3Pm9dj/5Zu87raN9zbfhoPEjxNYZuczR1o3vto8h+Vz6jJF137V+77O6p7+wPM7bUDfqyq9nw712WaOI3JXb8XQ7k3kd2hBTOQsAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPh/S1mPGwcONmuqor73mvJEzFAiU+pnqUOpx7F3IStXYt/ZcQWBXJ9WFbz00aurclSb+qgLWTqtQ/ztm8USDUamxxD2ZehFUhvrXRWt830qc2+MXKXGv1U6+HH8tqp3fdeMkXwD0dVByEJBAAA="
   "$PUMPKIN_BIN" < console.in > server2.log 2>&1 &
   SP=$!
   for _ in $(seq 120); do grep -q "Server is now running" server2.log && break; sleep 1; done
@@ -174,6 +178,18 @@ if [ -n "$SLOT" ]; then
   done
   wait "$MAO_PID" 2>/dev/null || true
   confere "reiniciar o servidor preserva previa e marcador do buried_treasure_map" grep -qE '^MAP [0-9]+ icons=[2-9].*bytes=16384 filled=[1-9]' "$W/Mao.log"
+
+  bot Volta "wait 6; slot 0; wait 8; quit"
+  VOLTA_PID=$!
+  c "tp Volta 0.5 120 0.5"; c "gamemode survival Volta"; c "clear Volta"
+  c "give Volta minecraft:buried_treasure_map[minecraft:map_id=500] 1"
+  for _ in $(seq 20); do
+    grep -qE '^MAP 500 icons=[2-9].*bytes=16384 filled=[1-9]' "$W/Volta.log" 2>/dev/null && break
+    kill -0 "$VOLTA_PID" 2>/dev/null || break
+    sleep 1
+  done
+  wait "$VOLTA_PID" 2>/dev/null || true
+  confere "mapa que parou no meio da busca e refeito ao segurar" grep -qE '^MAP 500 icons=[2-9].*bytes=16384 filled=[1-9]' "$W/Volta.log"
 else
   confere "achou slot do buried_treasure_map no bau" false
 fi
