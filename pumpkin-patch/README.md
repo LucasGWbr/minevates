@@ -342,6 +342,23 @@ No Pumpkin nada disso acontecia, e a farm de wither rose não dava rosa nenhuma.
 `tests/bots/wither-rose.sh`: rosa na grama, item na pedra e com `mob_griefing` desligado, rosa pela
 morte do efeito depois do Wither, nada sem o Wither; sem o 0094, os quatro casos com rosa falham.
 
+0097 a 0099 (issue #220, ainda não estão no painel) o wind charge mais perto do jogo oficial. Os
+números pulam o 0095 e o 0096 porque dois PRs abertos (#215 e #216) usam o 0095.
+0097 o wind charge não acende TNT. No jogo oficial (`BlockBehaviour.onExplosionHit`) a explosão que
+só aciona blocos nunca chama o `wasExploded`; aqui o TNT acendia e o bloco continuava no lugar, o
+que duplicava TNT. Vale também para o vento do Breeze.
+0098 perto de Terreno, no spawn e na arena o wind charge estoura (som e partícula) e empurra quem
+jogou. O claims e o regions cancelam o `EntityExplodeEvent` por causa de creeper e TNT, e o evento
+não diz o que explodiu, então a bola sumia sem fazer nada. Agora, com o evento cancelado, o Pumpkin
+ainda empurra quem jogou, e só ele: blocos, mobs e outros jogadores não são tocados, para ninguém
+tirar animal do cercado dos outros. Fora dessas áreas ela empurra todos, como no jogo oficial. O
+vento do Breeze continua barrado, e os plugins não mudam.
+0099 a bola sai com o movimento de quem joga somado (`Projectile.shootFromRotation`, como o tridente
+já fazia).
+Ficam para a 26.4.1: porta, alçapão, portão, botão, alavanca e sino acionados pelo wind charge, e o
+empurrão somado ao movimento no cliente. Teste com bots `tests/bots/wind-charge.sh` (o `mcbot` mostra
+`BURST` quando vê uma explosão e `PUSHED` quando é empurrado).
+
 0092 (issue #166, ainda não está no painel) a flecha do jogador no mapa aponta para onde ele olha,
 como no jogo oficial. A direção do ícone vai de 0 a 15, em passos de 22,5 graus (0 = sul). O jogo
 oficial (`MapItemSavedData.calculateRotation`) afasta o yaw de zero em 8 graus antes de converter
